@@ -48,5 +48,6 @@ def test_firmware_collector_reads_only_boot_variable_metadata_and_tpm_summary(tm
     assert record.firmware["efi_variables"]["boot_order"] == [1]
     assert record.firmware["efi_variables"]["boot_variable_count"] == 1
     assert record.firmware["tpm_event_logs"]["ascii_summary"]["parsed_records"] == 1
+    assert record.sources["firmware_metadata"]["status"] == "collected"
     assert record.completeness["firmware_timestamps"] == "reported_by_systemd_analyze"
     assert "ignored payload" not in str(record.firmware)

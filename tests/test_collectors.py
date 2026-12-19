@@ -29,10 +29,10 @@ def test_missing_journal_marks_source_unavailable(monkeypatch):
 
 
 def test_bad_journal_record_counted(monkeypatch):
-    monkeypatch.setattr(journal, "run_readonly", lambda *a, **k: CommandResult(True, True, stdout='not json\n{"MESSAGE":"ok"}\n'))
+    monkeypatch.setattr(journal, "run_readonly", lambda *a, **k: CommandResult(True, True, stdout='not json\n{"MESSAGE":"ok"}\n[]\n'))
     record = BootRecord.empty()
     journal.collect_journal(record)
-    assert record.sources["journal"]["malformed_lines"] == 1
+    assert record.sources["journal"]["malformed_lines"] == 2
     assert len(record.events) == 1
 
 
@@ -55,6 +55,7 @@ def test_historical_journal_boot_id_is_used_for_snapshot_identity(monkeypatch):
     journal.collect_journal(record, boot="-1")
     assert record.boot_id == "historical-id"
     assert record.platform["collection_context"]["runtime_boot_id"] == "current-id"
+    assert record.platform["collection_context"]["historical_journal_selection"] is True
     assert record.events[0].name == "readiness"
 
 
@@ -66,6 +67,34 @@ def test_stage_coverage_distinguishes_not_observed_and_unavailable():
     coverage = classify_stage_coverage(record)
     assert coverage["firmware"] == "metadata_available_no_timing"
     assert coverage["initramfs"] == "not_observed"
-    assert coverage["service_inventory"] == "not_applicable"
+    assert coverage["service_inventory"] == "unavailable"
     record.sources["dmesg"]["status"] = "unavailable"
     assert classify_stage_coverage(record)["initramfs"] == "unavailable"
+
+
+def test_stage_coverage_includes_tpm_metadata_without_efi():
+    record = BootRecord.empty()
+    record.firmware = {"efi_present": False, "tpm_event_logs": {"status": "present"}}
+    assert classify_stage_coverage(record)["firmware"] == "metadata_available_no_timing"
+
+
+
+def test_current_journal_selector_normalizes_to_zero_and_recovers_boot_id(monkeypatch):
+    seen = {}
+    content = json.dumps({
+        "__MONOTONIC_TIMESTAMP": "2000000",
+        "_BOOT_ID": "journal-current-id",
+        "MESSAGE": "Started service.",
+    })
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        return CommandResult(True, True, stdout=content)
+
+    monkeypatch.setattr(journal, "run_readonly", fake_run)
+    record = BootRecord.empty("unknown", "host")
+    journal.collect_journal(record, boot="current")
+    assert seen["argv"][2] == "0"
+    assert record.boot_id == "journal-current-id"
+    assert record.platform["collection_context"]["runtime_boot_id"] == "journal-current-id"
+    assert not record.platform["collection_context"].get("historical_journal_selection", False)

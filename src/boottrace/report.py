@@ -10,15 +10,17 @@ from typing import Any
 from boottrace.analysis import compare, fingerprint, timeline
 from boottrace.model import BootRecord
 
+MAX_SVG_EVENTS = 2000
+
 
 def write_json_report(record: BootRecord, output: Path, baseline: BootRecord | None = None) -> Path:
     payload: dict[str, Any] = {
         "boot": record.to_dict(), "timeline": timeline(record), "fingerprint": fingerprint(record),
     }
-    if baseline:
+    if baseline is not None:
         payload["comparison"] = compare(baseline, record)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     _restrict_file(output)
     return output
 
@@ -26,40 +28,57 @@ def write_json_report(record: BootRecord, output: Path, baseline: BootRecord | N
 def write_html_report(record: BootRecord, output: Path, baseline: BootRecord | None = None) -> Path:
     data = timeline(record)
     events = data["events"]
-    known_times = [event["timestamp"] for event in events if event.get("timestamp") is not None]
+    timed_events = [event for event in events if event.get("timestamp") is not None]
+    untimed_events = [event for event in events if event.get("timestamp") is None]
+    visible_events = timed_events[:MAX_SVG_EVENTS]
+    known_times = [float(event["timestamp"]) for event in visible_events]
     maximum = max(known_times, default=1.0)
     maximum = max(maximum, 0.001)
     width, left, right = 1000, 170, 30
     axis_width = width - left - right
     rows: list[str] = []
-    for index, event in enumerate(events):
+    for index, event in enumerate(visible_events):
         name = html.escape(str(event.get("unit") or event.get("name", "event")))
         message = html.escape(str(event.get("message", "")))
         stage = html.escape(str(event.get("stage", "unknown")))
-        stamp = event.get("timestamp")
-        if stamp is None:
-            position = left
-            time_label = "no timestamp"
-            dash = ' stroke-dasharray="4 4"'
-        else:
-            position = left + max(0, min(1, float(stamp) / maximum)) * axis_width
-            time_label = f"{float(stamp):.3f}s"
-            dash = ""
+        stamp = float(event["timestamp"])
+        position = left + max(0, min(1, stamp / maximum)) * axis_width
         color = "#c2410c" if event.get("severity") == "error" else "#2563eb"
         y = 46 + index * 27
         rows.append(
             f'<g><title>{message}</title>'
             f'<text x="8" y="{y + 4}" class="label">{name[:28]}</text>'
             f'<line x1="{left}" y1="{y}" x2="{position:.1f}" y2="{y}" stroke="#d1d5db"/>'
-            f'<circle cx="{position:.1f}" cy="{y}" r="5" fill="{color}"{dash}/>'
-            f'<text x="{min(position + 10, width - 155):.1f}" y="{y - 3}" class="label">{time_label} · {stage}</text></g>'
+            f'<circle cx="{position:.1f}" cy="{y}" r="5" fill="{color}"/>'
+            f'<text x="{min(position + 10, width - 155):.1f}" y="{y - 3}" class="label">{stamp:.3f}s · {stage}</text></g>'
         )
-    svg_height = max(90, 60 + len(events) * 27)
-    svg = (f'<svg viewBox="0 0 {width} {svg_height}" role="img" aria-label="Boot timeline" '
-           f'xmlns="http://www.w3.org/2000/svg"><line x1="{left}" y1="24" x2="{width-right}" y2="24" '
-           f'stroke="#6b7280"/><text x="{left}" y="15" class="axis">0s</text>'
-           f'<text x="{width-right-45}" y="15" class="axis">{maximum:.2f}s</text>{"".join(rows)}</svg>')
-    failed = [name for name, details in record.services.items() if details.get("failed") or details.get("active") == "failed"]
+    svg_height = max(90, 60 + len(visible_events) * 27)
+    svg = (
+        f'<svg viewBox="0 0 {width} {svg_height}" role="img" aria-label="Timestamped boot events" '
+        f'xmlns="http://www.w3.org/2000/svg"><line x1="{left}" y1="24" x2="{width-right}" y2="24" '
+        f'stroke="#6b7280"/><text x="{left}" y="15" class="axis">0s</text>'
+        f'<text x="{width-right-45}" y="15" class="axis">{maximum:.2f}s</text>{"".join(rows)}</svg>'
+    )
+    if not visible_events:
+        svg = '<p class="muted">No timestamped events were collected. No positions have been inferred.</p>'
+    truncated = len(timed_events) > len(visible_events)
+    svg_note = (
+        f'<p class="muted">Showing {len(visible_events)} of {len(timed_events)} timestamped events.</p>'
+        if truncated else ""
+    )
+
+    untimed_rows = "".join(
+        f"<tr><td>{html.escape(str(event.get('name', 'event')))}</td>"
+        f"<td>{html.escape(str(event.get('stage', 'unknown')))}</td>"
+        f"<td>{html.escape(str(event.get('source', 'unknown')))}</td>"
+        f"<td>{html.escape(str(event.get('message', '')))}</td></tr>"
+        for event in untimed_events
+    ) or '<tr><td colspan="4">No untimed observations.</td></tr>'
+
+    failed = [
+        name for name, details in record.services.items()
+        if details.get("failed") or details.get("active") == "failed"
+    ]
     stage_rows = "".join(
         f"<tr><td>{html.escape(stage)}</td><td>{duration:.3f}s</td></tr>"
         for stage, duration in sorted(record.stage_durations.items())
@@ -74,12 +93,15 @@ def write_html_report(record: BootRecord, output: Path, baseline: BootRecord | N
         for item in record.critical_chain
     ) or "<li>No critical-chain data available.</li>"
     compare_html = ""
-    if baseline:
-        report = compare(baseline, record)
-        compare_html = f"<h2>Regression analysis</h2><p>{report['summary']['count']} finding(s); " \
-                       f"{report['summary']['errors']} error(s), {report['summary']['warnings']} warning(s).</p>" \
-                       f"<pre>{html.escape(json.dumps(report['regressions'], indent=2))}</pre>"
+    if baseline is not None:
+        comparison = compare(baseline, record)
+        compare_html = (
+            f"<h2>Regression analysis</h2><p>{comparison['summary']['count']} finding(s); "
+            f"{comparison['summary']['errors']} error(s), {comparison['summary']['warnings']} warning(s).</p>"
+            f"<pre>{html.escape(json.dumps(comparison['regressions'], indent=2, allow_nan=False))}</pre>"
+        )
     fingerprint_data = fingerprint(record)
+    coverage = record.completeness.get("stage_assessment", {})
     doc = f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Boottrace report · {html.escape(record.boot_id)}</title>
@@ -87,18 +109,21 @@ def write_html_report(record: BootRecord, output: Path, baseline: BootRecord | N
 :root{{color-scheme:light dark;font-family:system-ui,sans-serif}}body{{max-width:1100px;margin:2rem auto;padding:0 1rem;line-height:1.5}}
 header,section{{border:1px solid #8885;border-radius:12px;padding:1rem;margin:1rem 0}}h1{{margin:.2rem 0}}.muted{{opacity:.72}}
 svg{{width:100%;height:auto;overflow:visible}}.label{{font:12px system-ui;fill:currentColor}}.axis{{font:11px system-ui;fill:currentColor}}
-table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;border-bottom:1px solid #8885;padding:.4rem}}
-code,pre{{overflow-wrap:anywhere}}pre{{white-space:pre-wrap}}.pill{{display:inline-block;border:1px solid #8888;border-radius:99px;padding:.1rem .55rem;margin:.15rem}}
+table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;border-bottom:1px solid #8885;padding:.4rem;vertical-align:top}}
+code,pre{{overflow-wrap:anywhere}}pre{{white-space:pre-wrap}}td:nth-child(4){{max-width:55rem}}
 </style></head><body>
 <header><h1>Boottrace</h1><div class="muted">Read-only boot observation report</div>
 <p>Host: <strong>{html.escape(record.hostname)}</strong> · Kernel: <strong>{html.escape(str(record.kernel.get('release','unknown')))}</strong></p>
 <p>Boot ID: <code>{html.escape(record.boot_id)}</code> · Init: <strong>{html.escape(record.init_system)}</strong></p>
 <p>Captured: {html.escape(record.captured_at)}</p></header>
-<section><h2>Boot timeline</h2><p class="muted">Dots are timestamped observations; entries without timestamps are anchored at the origin and dashed.</p>{svg}</section>
+<section><h2>Boot timeline</h2><p class="muted">Only events with measured source timestamps receive a plotted position.</p>{svg}{svg_note}</section>
+<section><h2>Observations without timestamps</h2><p class="muted">These entries are deliberately kept outside the time axis.</p>
+<table><thead><tr><th>Event</th><th>Stage</th><th>Source</th><th>Message</th></tr></thead><tbody>{untimed_rows}</tbody></table></section>
 <section><h2>Reported stage durations</h2><table><thead><tr><th>Stage</th><th>Duration</th></tr></thead><tbody>{stage_rows}</tbody></table></section>
 <section><h2>Failed services</h2><ul>{failure_html}</ul><h2>Critical dependency chain</h2><ol>{chain_html}</ol>
 <h2>Diagnostics</h2><ul>{warning_html}</ul></section>
-<section><h2>Collection coverage</h2><pre>{html.escape(json.dumps(record.sources, indent=2, sort_keys=True))}</pre>
+<section><h2>Stage evidence coverage</h2><pre>{html.escape(json.dumps(coverage, indent=2, sort_keys=True))}</pre>
+<h2>Collector status</h2><pre>{html.escape(json.dumps(record.sources, indent=2, sort_keys=True))}</pre>
 <h2>Measurement caveats</h2><ul><li>Firmware and bootloader timings are shown only when explicitly supplied by a collector.</li>
 <li>Journal and dmesg timestamps are relative to boot when the source exposes monotonic time.</li>
 <li>Missing sources are unavailable, not assumed to have completed successfully.</li></ul></section>

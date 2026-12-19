@@ -26,16 +26,32 @@ def test_invalid_snapshot_identifier_rejected(tmp_path: Path):
         raise AssertionError("path traversal identifier accepted")
 
 
+def test_malicious_latest_pointer_rejected(tmp_path: Path):
+    (tmp_path / "latest.json").write_text('{"snapshot":"../../etc/passwd.json"}')
+    try:
+        load_record("latest", tmp_path)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("latest pointer traversal accepted")
+
+
 def test_html_and_json_reports(tmp_path: Path):
     record = BootRecord.empty("report-1", "machine")
     record.kernel = {"release": "6.8.0"}
     record.stage_durations = {"kernel": 2.5}
-    record.events = [BootEvent("kernel_message", 0.5, "kernel", "dmesg", message="hello <world>")]
+    record.events = [
+        BootEvent("kernel_message", 0.5, "kernel", "dmesg", message="hello <world>"),
+        BootEvent("service_failure", None, "services", "systemctl", message="unit failed"),
+    ]
     html_file = write_html_report(record, tmp_path / "report.html")
     json_file = write_json_report(record, tmp_path / "report.json")
     html_text = html_file.read_text()
     assert "<svg" in html_text
     assert "hello &lt;world&gt;" in html_text
+    assert "Observations without timestamps" in html_text
+    assert "unit failed" in html_text
+    assert "no timestamp" not in html_text
     assert html_file.stat().st_mode & 0o077 == 0
     payload = json.loads(json_file.read_text())
     assert payload["fingerprint"]["algorithm"] == "sha256"

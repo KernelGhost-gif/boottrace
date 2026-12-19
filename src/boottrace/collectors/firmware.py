@@ -12,11 +12,13 @@ TPM_DIR = Path("/sys/kernel/security/tpm0")
 
 
 def collect_firmware(record: BootRecord) -> None:
+    efi_root_present = EFI_DIR.parent.exists()
+    efi_variables_status = "unavailable"
     firmware: dict[str, object] = {
-        "efi_present": EFI_DIR.parent.exists(),
+        "efi_present": efi_root_present,
         "platform_size_bits": _read_int("/sys/firmware/efi/fw_platform_size"),
-        "efi_variables": {"status": "unavailable"},
-        "tpm_event_logs": {"status": "unavailable"},
+        "efi_variables": {"status": "not_present" if not efi_root_present else "unavailable"},
+        "tpm_event_logs": {"status": "not_present_or_securityfs_unavailable"},
         "measurement_scope": "Metadata only; EFI/TPM availability does not reveal firmware stage timestamps.",
         "timing_source": "systemd-analyze" if "firmware" in record.stage_durations else None,
     }
@@ -32,25 +34,37 @@ def collect_firmware(record: BootRecord) -> None:
                 "boot_next": _read_efi_uint(paths, "BootNext", 2),
                 "boot_order": _read_efi_uint_list(paths, "BootOrder"),
             }
+            efi_variables_status = "collected"
         except OSError as exc:
             firmware["efi_variables"] = {"status": "permission_denied_or_unavailable", "reason": str(exc)}
     event_paths = [TPM_DIR / "binary_bios_measurements", TPM_DIR / "ascii_bios_measurements"]
     present = [path for path in event_paths if path.exists()]
+    tpm_status = "unavailable"
     if present:
         try:
             sizes = {path.name: path.stat().st_size for path in present}
             ascii_path = TPM_DIR / "ascii_bios_measurements"
-            ascii_summary = _parse_ascii_event_log(ascii_path.read_text(encoding="utf-8", errors="replace")[:4_000_000]) if ascii_path in present else None
+            ascii_summary = (
+                _parse_ascii_event_log(ascii_path.read_text(encoding="utf-8", errors="replace")[:4_000_000])
+                if ascii_path in present else None
+            )
             firmware["tpm_event_logs"] = {
                 "status": "present", "files": [path.name for path in present],
                 "sizes_bytes": sizes, "ascii_summary": ascii_summary,
                 "binary_log_interpretation": "not implemented; presence and size only",
             }
+            tpm_status = "collected"
         except OSError as exc:
             firmware["tpm_event_logs"] = {"status": "permission_denied_or_unavailable", "reason": str(exc)}
+    elif not TPM_DIR.exists():
+        tpm_status = "not_present_or_securityfs_unavailable"
     record.firmware = firmware
+    metadata_available = efi_variables_status == "collected" or tpm_status == "collected"
     record.sources["firmware_metadata"] = {
-        "status": "collected", "privileged": "sometimes",
+        "status": "collected" if metadata_available else "unavailable",
+        "efi_status": efi_variables_status,
+        "tpm_status": tpm_status,
+        "privileged": "sometimes",
         "note": "Read-only EFI variable directory and TPM event-log metadata only.",
     }
     record.completeness["firmware_timestamps"] = (

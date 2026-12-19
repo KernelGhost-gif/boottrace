@@ -6,7 +6,7 @@
 
 ## Features
 
-- Independent collectors for `/proc`, `dmesg`, `journalctl`, systemd tools, EFI variable metadata and TPM event-log metadata.
+- Independent collectors for `/proc`, `dmesg`, `journalctl`, systemd tools, OpenRC, Upstart, runit, s6 and SysV script inventory, plus EFI variable metadata and TPM event-log metadata.
 - A unified event timeline using monotonic timestamps when available, retaining untimed observations rather than assigning fabricated positions.
 - `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
 - Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
@@ -61,7 +61,7 @@ The regression detector defaults to a stage-delay threshold of at least **1 seco
 
 Use `--json` on collection, inspection, timeline, fingerprint and comparison commands for machine-readable output. The `report` command supports `--format html` (default) and `--format json`.
 
-For a previous journal boot, `boottrace collect --boot -1` selects the previous boot in `journalctl`. When exactly one journal boot ID is present, that ID becomes the snapshot ID; `platform.collection_context.runtime_boot_id` records the currently running kernel boot ID. `/proc`, active modules, EFI and systemd unit state still describe the currently running system, which is also stated in the collection context. Do not interpret those live measurements as historical data. For accurate cross-boot comparisons, collect each boot while it is running and retain its snapshot.
+For a previous journal boot, `boottrace collect --boot -1` selects the previous boot in `journalctl`. When exactly one journal boot ID is present, that ID becomes the snapshot ID; `platform.collection_context.runtime_boot_id` records the currently running kernel boot ID. `/proc`, active modules and EFI/TPM metadata still describe the currently running system, which is stated in the collection context. The live `dmesg` ring buffer, systemd timing tools and service-manager state are deliberately skipped for historical selections because they describe the currently running boot. Do not interpret live host metadata as historical data. For accurate cross-boot comparisons, collect each boot while it is running and retain its snapshot.
 
 ## Data sources and confidence
 
@@ -81,17 +81,17 @@ The values `firmware` and `loader` in `systemd-analyze time` are surfaced only i
 
 ### Non-systemd systems
 
-The kernel, `/proc`, `dmesg` and firmware collectors are independent of systemd. On a non-systemd machine, the init-system identity is inferred from `/proc/1/exe` and systemd-specific sources are marked `not_present` or unavailable. No init-specific startup timing is fabricated. Additional init-specific plugins can be added without changing the snapshot format.
+The kernel, `/proc`, `dmesg` and firmware collectors are independent of systemd. OpenRC (`rc-status`), Upstart (`initctl`), runit (`sv`) and s6 (`s6-svstat`) are queried through their native read-only status commands when present. SysV/BusyBox hosts receive an init-script inventory only; Boottrace does not guess service runtime state where no safe portable status interface exists. On a non-systemd machine, the init-system identity is inferred from `/proc/1/exe` and systemd-specific sources are marked `not_present` or unavailable. No init-specific startup timing is fabricated. Additional init-specific plugins can be added without changing the snapshot format.
 
 ## Safety and privacy
 
-Boottrace is read-only. It does not write EFI variables, bootloader configuration, kernel parameters, service state or system configuration. It does not run commands through a shell. It does not automatically request root privileges. Some kernel logs, journals, EFI metadata and TPM files may be unavailable to an unprivileged user; that limitation is recorded in the snapshot. If needed, run the individual read-only collectors with an appropriately authorized account rather than granting broad persistent privileges.
+Boottrace is read-only. It does not write EFI variables, bootloader configuration, kernel parameters, service state or system configuration. It does not run commands through a shell. Collector subprocesses are restricted to an explicit command allow-list, resolved only from standard system executable directories, and launched with a minimal environment. It does not automatically request root privileges. Some kernel logs, journals, EFI metadata and TPM files may be unavailable to an unprivileged user; that limitation is recorded in the snapshot. If needed, run the individual read-only collectors with an appropriately authorized account rather than granting broad persistent privileges.
 
 Snapshots and reports can contain hostnames, kernel command-line values, service names and log messages. Review and redact them before publishing or sharing. The local store and generated report files use owner-only permissions where supported.
 
 ## Data model
 
-Snapshots are versioned JSON (`schema_version`). Events carry a stage, source, confidence (`measured` or `inferred`), optional monotonic timestamp, severity and optional unit/dependency metadata. Log-derived stage labels are explicitly marked as classified from the message; an absent timestamp remains `null`. The snapshot's `completeness.stage_assessment` distinguishes measured timing, observed log evidence, not-observed stages, non-applicable collectors and unavailable sources. The timeline flags negative, non-finite and implausible timestamp ranges without silently rewriting them.
+Snapshots are versioned JSON (`schema_version`). Events carry a stage, source, confidence, optional monotonic timestamp, severity and optional unit/dependency metadata. Kernel/journal timestamps are marked as measured when supplied by the source; stage attribution from free-form log text is separately marked as inferred. An absent timestamp remains `null`. The snapshot's `completeness.stage_assessment` distinguishes measured timing, observed log evidence, not-observed stages, non-applicable collectors and unavailable sources. The timeline flags negative, non-finite and implausible timestamp ranges without silently rewriting them.
 
 The fingerprint intentionally excludes volatile data such as capture time and boot ID. It includes the kernel, boot command line, init system, firmware metadata, loaded driver inventory, service inventory and available stage durations. Therefore a digest change indicates a changed observed fingerprint, not necessarily a performance regression.
 

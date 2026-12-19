@@ -1,4 +1,5 @@
 """Boot timeline normalization, fingerprints, and regression analysis."""
+
 from __future__ import annotations
 
 import hashlib
@@ -9,9 +10,18 @@ from typing import Any
 from boottrace.model import BootRecord
 
 
+def _finite_number(value: Any) -> bool:
+    if not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
 def _sort_key(event: Any) -> tuple[bool, float, str, str]:
     value = event.timestamp
-    valid = isinstance(value, (int, float)) and math.isfinite(value)
+    valid = _finite_number(value)
     return (not valid, float(value) if valid else math.inf, event.stage, event.name)
 
 
@@ -24,31 +34,45 @@ def timeline(record: BootRecord) -> dict[str, Any]:
             if event.metadata.get("timestamp_anomaly"):
                 anomalies.append(f"Non-finite timestamp in {event.source}")
             continue
-        if not isinstance(value, (int, float)) or not math.isfinite(value):
+        if not _finite_number(value):
             anomalies.append(f"Non-finite timestamp {value!r} in {event.source}")
             continue
         if value < 0:
             anomalies.append(f"Negative monotonic timestamp {value:.6f}s in {event.source}")
         if event.source in previous and value + 1e-6 < previous[event.source]:
-            anomalies.append(f"Non-monotonic source timestamps in {event.source}: {value:.6f}s after {previous[event.source]:.6f}s")
+            anomalies.append(
+                f"Non-monotonic source timestamps in {event.source}: "
+                f"{value:.6f}s after {previous[event.source]:.6f}s"
+            )
         previous[event.source] = value
     ordered = sorted(record.events, key=_sort_key)
     uptime = record.platform.get("uptime_seconds")
-    for event in ordered:
-        value = event.timestamp
-        if isinstance(value, (int, float)) and math.isfinite(value) and isinstance(uptime, (int, float)) and value > uptime + 60:
-            anomalies.append(f"Event timestamp {value:.3f}s exceeds captured uptime {uptime:.3f}s")
-            break
+    context = record.platform.get("collection_context", {})
+    if not isinstance(context, dict):
+        context = {}
+    runtime_boot_id = context.get("runtime_boot_id")
+    uptime_matches_selected_boot = (
+        not context.get("historical_journal_selection")
+        and (not runtime_boot_id or runtime_boot_id == record.boot_id)
+    )
+    if uptime_matches_selected_boot:
+        for event in ordered:
+            value = event.timestamp
+            if (
+                _finite_number(value)
+                and isinstance(uptime, (int, float)) and value > uptime + 60
+            ):
+                anomalies.append(f"Event timestamp {value:.3f}s exceeds captured uptime {uptime:.3f}s")
+                break
     return {
-        "boot_id": record.boot_id,
-        "hostname": record.hostname,
+        "boot_id": record.boot_id, "hostname": record.hostname,
         "events": [event.to_dict() for event in ordered],
         "stage_durations": dict(sorted(record.stage_durations.items())),
-        "critical_chain": record.critical_chain,
-        "anomalies": anomalies,
+        "critical_chain": record.critical_chain, "anomalies": anomalies,
         "measurement_notes": [
             "Monotonic timestamps are relative to boot and are preferred for ordering.",
             "Events without timestamps are retained without fabricated positions.",
+            "Historical journal timestamps are not compared with the current boot's uptime.",
             "Firmware and bootloader stages are shown only when a source explicitly supplies a duration.",
         ],
     }
@@ -56,95 +80,226 @@ def timeline(record: BootRecord) -> dict[str, Any]:
 
 def fingerprint(record: BootRecord) -> dict[str, Any]:
     body = {
-        "schema_version": record.schema_version,
-        "kernel": record.kernel,
-        "boot_parameters": sorted(record.boot_parameters),
-        "init_system": record.init_system,
-        "firmware": record.firmware,
-        "drivers": sorted(set(record.drivers)),
+        "schema_version": record.schema_version, "kernel": record.kernel,
+        "boot_parameters": sorted(record.boot_parameters), "init_system": record.init_system,
+        "observation_scope": {
+            "selected_boot": "historical_journal_only" if _selected_historical(record) else "current_runtime_boot",
+            "kernel_driver_firmware_metadata": "current_runtime_system",
+            "systemd_metrics": (
+                "skipped_for_historical_boot" if _selected_historical(record)
+                else "current_runtime_system" if record.init_system == "systemd" else "not_applicable_non_systemd"
+            ),
+            "service_manager_data": "skipped_for_historical_boot" if _selected_historical(record) else "current_runtime_system",
+        },
+        "firmware": record.firmware, "drivers": sorted(set(record.drivers)),
         "services": {
-            name: {key: value for key, value in sorted(details.items()) if key in {"load", "active", "sub", "failed"}}
+            name: {
+                key: value for key, value in sorted(details.items())
+                if key in {"load", "active", "sub", "failed", "unit_file_state", "preset"}
+            }
             for name, details in sorted(record.services.items())
         },
         "stage_durations": dict(sorted(record.stage_durations.items())),
     }
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return {"algorithm": "sha256", "digest": hashlib.sha256(canonical.encode()).hexdigest(), **body}
 
 
-def compare(old: BootRecord, new: BootRecord, *, absolute_threshold: float = 1.0,
-            relative_threshold: float = 0.15) -> dict[str, Any]:
-    if not math.isfinite(absolute_threshold) or not math.isfinite(relative_threshold) or absolute_threshold < 0 or relative_threshold < 0:
+def compare(
+    old: BootRecord, new: BootRecord, *, absolute_threshold: float = 1.0,
+    relative_threshold: float = 0.15,
+) -> dict[str, Any]:
+    if (
+        not _finite_number(absolute_threshold) or not _finite_number(relative_threshold)
+        or absolute_threshold < 0 or relative_threshold < 0
+    ):
         raise ValueError("Regression thresholds must be finite and non-negative")
+
     regressions: list[dict[str, Any]] = []
     stage_deltas: dict[str, dict[str, Any]] = {}
     for stage in sorted(set(old.stage_durations) | set(new.stage_durations)):
         before, after = old.stage_durations.get(stage), new.stage_durations.get(stage)
-        if before is None or after is None:
+        if not _valid_duration(before) or not _valid_duration(after):
             stage_deltas[stage] = {"before": before, "after": after, "regressed": False}
             continue
         delta = after - before
-        relative = delta / before if before > 0 else (1.0 if delta > 0 else 0.0)
-        regressed = delta > 0 and delta >= absolute_threshold and relative >= relative_threshold
-        stage_deltas[stage] = {"before": before, "after": after, "delta": delta, "relative_change": relative, "regressed": regressed}
+        relative = delta / before if before > 0 else None
+        relative_pass = before == 0 or (relative is not None and relative >= relative_threshold)
+        regressed = delta > 0 and delta >= absolute_threshold and relative_pass
+        stage_deltas[stage] = {
+            "before": before, "after": after, "delta": delta,
+            "relative_change": relative, "regressed": regressed,
+        }
         if regressed:
-            regressions.append({"kind": "stage_delay", "severity": "warning", "subject": stage,
-                                "before": before, "after": after, "delta": delta,
-                                "message": f"{stage} duration increased by {delta:.2f}s ({relative:.0%})."})
+            percentage = "new from zero" if relative is None else f"{relative:.0%}"
+            regressions.append({
+                "kind": "stage_delay", "severity": "warning", "subject": stage,
+                "before": before, "after": after, "delta": delta,
+                "message": f"{stage} duration increased by {delta:.2f}s ({percentage}).",
+            })
+
     for unit in sorted(set(old.services) & set(new.services)):
         before = old.services[unit].get("duration_seconds")
         after = new.services[unit].get("duration_seconds")
-        if isinstance(before, (int, float)) and isinstance(after, (int, float)):
-            delta = after - before
-            relative = delta / before if before > 0 else (1.0 if delta > 0 else 0.0)
-            if delta > 0 and delta >= absolute_threshold and relative >= relative_threshold:
-                regressions.append({"kind": "unit_delay", "severity": "warning", "subject": unit,
-                                    "before": before, "after": after, "delta": delta,
-                                    "message": f"Unit {unit} startup duration increased by {delta:.2f}s ({relative:.0%})."})
-    old_failed = {name for name, data in old.services.items() if data.get("failed") or data.get("active") == "failed"}
-    new_failed = {name for name, data in new.services.items() if data.get("failed") or data.get("active") == "failed"}
+        if not _valid_duration(before) or not _valid_duration(after):
+            continue
+        delta = after - before
+        relative = delta / before if before > 0 else None
+        relative_pass = before == 0 or (relative is not None and relative >= relative_threshold)
+        if delta > 0 and delta >= absolute_threshold and relative_pass:
+            percentage = "new from zero" if relative is None else f"{relative:.0%}"
+            regressions.append({
+                "kind": "unit_delay", "severity": "warning", "subject": unit,
+                "before": before, "after": after, "delta": delta,
+                "message": f"Unit {unit} startup duration increased by {delta:.2f}s ({percentage}).",
+            })
+
+    old_inventory = (
+        old.sources.get("service_inventory", {}).get("status") == "collected"
+        or old.sources.get("systemd_units", {}).get("status") == "collected"
+    )
+    old_failed = {
+        name for name, data in old.services.items()
+        if data.get("failed") or data.get("active") == "failed"
+    }
+    new_failed = {
+        name for name, data in new.services.items()
+        if data.get("failed") or data.get("active") == "failed"
+    }
     for unit in sorted(new_failed - old_failed):
-        regressions.append({"kind": "new_service_failure", "severity": "error", "subject": unit,
-                            "message": f"Service {unit} is failed in the newer boot but was not failed in the baseline."})
-    removed = sorted(set(old.drivers) - set(new.drivers))
-    added = sorted(set(new.drivers) - set(old.drivers))
-    for driver in removed:
-        regressions.append({"kind": "driver_removed", "severity": "warning", "subject": driver,
-                            "message": f"Previously loaded driver {driver} is absent from the newer inventory; this may be intentional."})
-    if old.kernel.get("release") and new.kernel.get("release") and old.kernel.get("release") != new.kernel.get("release"):
-        regressions.append({"kind": "kernel_version_change", "severity": "info", "subject": "kernel",
-                            "before": old.kernel.get("release"), "after": new.kernel.get("release"),
-                            "message": "Kernel release changed between snapshots."})
-    if old.init_system != new.init_system:
-        regressions.append({"kind": "init_system_change", "severity": "info", "subject": "init_system",
-                            "before": old.init_system, "after": new.init_system,
-                            "message": "Init system changed between snapshots."})
-    if set(old.boot_parameters) != set(new.boot_parameters):
-        regressions.append({"kind": "boot_parameter_change", "severity": "info", "subject": "kernel command line",
-                            "added": sorted(set(new.boot_parameters) - set(old.boot_parameters)),
-                            "removed": sorted(set(old.boot_parameters) - set(new.boot_parameters)),
-                            "message": "Kernel boot parameters changed between snapshots."})
+        old_details = old.services.get(unit, {})
+        baseline_state_known = old_inventory or (
+            (isinstance(old_details.get("failed"), bool) and old_details.get("active") != "unknown")
+            or old_details.get("active") in {"active", "inactive", "failed"}
+        )
+        if not baseline_state_known:
+            continue
+        regressions.append({
+            "kind": "new_service_failure", "severity": "error", "subject": unit,
+            "message": f"Service {unit} is failed in the newer boot but was not failed in the baseline.",
+        })
+
+    metadata_comparable = not _selected_historical(old) and not _selected_historical(new)
+    old_driver_inventory = old.sources.get("driver_inventory", {}).get("status") == "collected"
+    new_driver_inventory = new.sources.get("driver_inventory", {}).get("status") == "collected"
+    removed: list[str] = []
+    added: list[str] = []
+    if metadata_comparable and old_driver_inventory and new_driver_inventory:
+        removed = sorted(set(old.drivers) - set(new.drivers))
+        added = sorted(set(new.drivers) - set(old.drivers))
+        for driver in removed:
+            regressions.append({
+                "kind": "driver_removed", "severity": "warning", "subject": driver,
+                "message": f"Previously observed driver {driver} is absent from the newer inventory; this may be intentional.",
+            })
+
+    if metadata_comparable:
+        old_kernel, new_kernel = old.kernel.get("release"), new.kernel.get("release")
+        if old_kernel and new_kernel and old_kernel != new_kernel:
+            regressions.append({
+                "kind": "kernel_version_change", "severity": "info", "subject": "kernel",
+                "before": old_kernel, "after": new_kernel,
+                "message": "Kernel release changed between snapshots.",
+            })
+        if old.init_system != new.init_system:
+            regressions.append({
+                "kind": "init_system_change", "severity": "info", "subject": "init_system",
+                "before": old.init_system, "after": new.init_system,
+                "message": "Init system changed between snapshots.",
+            })
+        if set(old.boot_parameters) != set(new.boot_parameters):
+            regressions.append({
+                "kind": "boot_parameter_change", "severity": "info", "subject": "kernel command line",
+                "added": sorted(set(new.boot_parameters) - set(old.boot_parameters)),
+                "removed": sorted(set(old.boot_parameters) - set(new.boot_parameters)),
+                "message": "Kernel boot parameters changed between snapshots.",
+            })
+        regressions.extend(_firmware_changes(old, new))
+        if (
+            old.sources.get("systemd_unit_files", {}).get("status") == "collected"
+            and new.sources.get("systemd_unit_files", {}).get("status") == "collected"
+        ):
+            for unit in sorted(set(old.services) & set(new.services)):
+                before_state = old.services[unit].get("unit_file_state")
+                after_state = new.services[unit].get("unit_file_state")
+                if before_state is not None and after_state is not None and before_state != after_state:
+                    regressions.append({
+                        "kind": "unit_enablement_change", "severity": "info", "subject": unit,
+                        "before": before_state, "after": after_state,
+                        "message": f"Unit file state for {unit} changed from {before_state} to {after_state}.",
+                    })
     for warning in new.warnings:
         lowered = warning.lower()
         if any(word in lowered for word in ("initramfs", "initrd", "rootfs")):
-            regressions.append({"kind": "initramfs_diagnostic", "severity": "warning", "subject": "initramfs", "message": warning})
+            regressions.append({
+                "kind": "initramfs_diagnostic", "severity": "warning",
+                "subject": "initramfs", "message": warning,
+            })
+
     old_counts = _initialization_failures(old)
     new_counts = _initialization_failures(new)
     for signature, count in sorted(new_counts.items()):
         if count >= 2 and count > old_counts.get(signature, 0):
-            regressions.append({"kind": "repeated_initialization_failure", "severity": "warning", "subject": signature,
-                                "before_count": old_counts.get(signature, 0), "after_count": count,
-                                "message": f"Repeated initialization diagnostic increased to {count}: {signature}"})
+            regressions.append({
+                "kind": "repeated_initialization_failure", "severity": "warning",
+                "subject": signature, "before_count": old_counts.get(signature, 0),
+                "after_count": count,
+                "message": f"Repeated initialization diagnostic increased to {count}: {signature}",
+            })
     return {
         "baseline": {"boot_id": old.boot_id, "captured_at": old.captured_at, "hostname": old.hostname},
         "candidate": {"boot_id": new.boot_id, "captured_at": new.captured_at, "hostname": new.hostname},
         "thresholds": {"absolute_seconds": absolute_threshold, "relative_fraction": relative_threshold},
-        "stage_deltas": stage_deltas,
-        "driver_changes": {"added": added, "removed": removed},
+        "stage_deltas": stage_deltas, "driver_changes": {"added": added, "removed": removed},
+        "scope": {
+            "configuration_metadata_comparable": metadata_comparable,
+            "note": (
+                "At least one snapshot was collected using a historical journal boot selector. "
+                "Kernel, command-line, driver, systemd and firmware metadata describe the current "
+                "runtime host, not that historical boot; cross-snapshot configuration comparisons were skipped."
+                if not metadata_comparable else "Both snapshots describe their current runtime boot."
+            ),
+        },
         "regressions": regressions,
-        "summary": {"count": len(regressions), "errors": sum(x["severity"] == "error" for x in regressions),
-                    "warnings": sum(x["severity"] == "warning" for x in regressions)},
+        "summary": {
+            "count": len(regressions),
+            "errors": sum(item["severity"] == "error" for item in regressions),
+            "warnings": sum(item["severity"] == "warning" for item in regressions),
+        },
     }
+
+
+def _selected_historical(record: BootRecord) -> bool:
+    context = record.platform.get("collection_context", {})
+    return bool(context.get("historical_journal_selection")) if isinstance(context, dict) else False
+
+
+def _valid_duration(value: Any) -> bool:
+    return _finite_number(value) and value >= 0
+
+
+def _firmware_changes(old: BootRecord, new: BootRecord) -> list[dict[str, Any]]:
+    before, after = old.firmware, new.firmware
+    changes: list[dict[str, Any]] = []
+    for key in ("efi_present", "platform_size_bits"):
+        if key in before and key in after and before[key] != after[key]:
+            changes.append({
+                "kind": "firmware_metadata_change", "severity": "info", "subject": key,
+                "before": before[key], "after": after[key],
+                "message": f"Firmware metadata field {key} changed between snapshots.",
+            })
+    old_vars, new_vars = before.get("efi_variables", {}), after.get("efi_variables", {})
+    if not isinstance(old_vars, dict) or not isinstance(new_vars, dict):
+        return changes
+    for key in ("boot_current", "boot_order"):
+        left, right = old_vars.get(key), new_vars.get(key)
+        if left is not None and right is not None and left != right:
+            changes.append({
+                "kind": "efi_boot_selection_change", "severity": "info", "subject": key,
+                "before": left, "after": right,
+                "message": f"EFI {key} changed between snapshots.",
+            })
+    return changes
 
 
 def _initialization_failures(record: BootRecord) -> dict[str, int]:
@@ -154,6 +309,5 @@ def _initialization_failures(record: BootRecord) -> dict[str, int]:
             continue
         message = " ".join(event.message.lower().split())
         if any(token in message for token in ("failed", "failure", "error", "timed out", "timeout")):
-            signature = message[:180]
-            counts[signature] = counts.get(signature, 0) + 1
+            counts[message[:180]] = counts.get(message[:180], 0) + 1
     return counts

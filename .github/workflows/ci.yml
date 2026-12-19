@@ -24,10 +24,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install project and test dependencies
         run: python -m pip install --upgrade pip pytest && python -m pip install -e .
+      - name: Compile source and tests
+        run: python -m compileall -q src tests
       - name: Run tests
         run: python -m pytest -q
+      - name: Build wheel
+        run: python -m pip wheel --no-deps . --wheel-dir /tmp/boottrace-wheel
       - name: CLI smoke test
-        run: python -m boottrace --help
+        run: python -m boottrace --help && python -m boottrace --version
 
   debian:
     name: Debian Bookworm · Python 3.11
@@ -41,6 +45,9 @@ jobs:
             apt-get install -y python3 python3-pip
             python3 -m pip install --break-system-packages pytest
             python3 -m pip install --break-system-packages -e .
+            python3 -m compileall -q src tests
             python3 -m pytest -q
+            python3 -m pip wheel --break-system-packages --no-deps . --wheel-dir /tmp/boottrace-wheel
             python3 -m boottrace --help
+            python3 -m boottrace --version
           '
