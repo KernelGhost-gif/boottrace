@@ -79,10 +79,12 @@ def test_critical_chain_dependencies():
 
 
 def test_systemd_duration_overflow_is_ignored():
-    from boottrace.collectors.systemd import parse_blame, parse_systemd_time
+    from boottrace.collectors.systemd import parse_blame, parse_critical_chain as systemd_critical_chain, parse_systemd_time
 
     timing = parse_systemd_time("Startup finished in 1e999999s (kernel) = 1e999999s")
     assert timing == {}
+    chain = systemd_critical_chain("network.service @1e999999s")
+    assert chain[0]["activated_at_seconds"] is None
     blame = parse_blame("1e999999s broken.service\n2.0s good.service")
     assert "broken.service" not in blame
     assert blame["good.service"]["duration_seconds"] == 2.0

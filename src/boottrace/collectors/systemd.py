@@ -8,7 +8,7 @@ import re
 from boottrace.model import BootEvent, BootRecord
 from .base import run_readonly
 
-DURATION = re.compile(r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|min)")
+DURATION = re.compile(r"(?<![A-Za-z0-9_.])(?P<value>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>ms|s|min)\b")
 
 
 def _seconds(value: str, unit: str) -> float:
