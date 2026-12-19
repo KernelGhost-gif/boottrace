@@ -1,0 +1,5 @@
+[    0.000000] Linux version 6.8.0-test
+[    0.125000] efi: EFI v2.8 by EDK II
+[    0.250000] ACPI: Early table checksum verification disabled
+[    1.500000] initramfs: unpacking failed: invalid magic at start of compressed archive
+[    2.000000] device probe failed with error -22

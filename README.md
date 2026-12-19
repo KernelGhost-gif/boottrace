@@ -1,0 +1,119 @@
+# Boottrace
+
+**Boottrace** is a read-only Linux boot observability and regression-analysis tool. It gathers evidence from the kernel, systemd (when present), the system journal, EFI metadata and TPM event-log metadata, then stores normalized snapshots for comparison across boots or machines.
+
+> Boottrace observes what the operating system exposes. It does not claim that userspace can see every firmware operation, and it never invents firmware timestamps.
+
+## Features
+
+- Independent collectors for `/proc`, `dmesg`, `journalctl`, systemd tools, EFI variable metadata and TPM event-log metadata.
+- A unified event timeline using monotonic timestamps when available, retaining untimed observations rather than assigning fabricated positions.
+- `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
+- Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
+- Stable SHA-256 fingerprints for kernel/build configuration, command line, init system, firmware metadata, drivers, service inventory and reported timings.
+- Private local JSON snapshots and standalone HTML/SVG plus JSON reports.
+- No third-party runtime dependencies; Python 3.11 or newer.
+
+## Install
+
+```sh
+python -m pip install .
+# or for development/tests
+python -m pip install -e '.[test]'
+```
+
+Then run `boottrace --help`.
+
+## Quick start
+
+```sh
+boottrace collect
+boottrace inspect
+boottrace timeline
+boottrace fingerprint
+boottrace report --output boottrace-report.html
+```
+
+Snapshots are stored under `~/.local/share/boottrace/` by default. Override this with `--store-dir` or the `BOOTTRACE_HOME` environment variable. Snapshot files are created with owner-only permissions (directory `0700`, files `0600`) where supported.
+
+Collect again after a later boot, then compare:
+
+```sh
+boottrace collect
+boottrace compare <older-boot-id> <newer-boot-id>
+boottrace regressions
+boottrace report <newer-boot-id> --baseline <older-boot-id> --output comparison.html
+```
+
+The regression detector defaults to a stage-delay threshold of at least **1 second and 15%**. Tune it with `--absolute-threshold` and `--relative-threshold` (fraction, e.g. `0.10` for 10%). A stage is compared only when both snapshots contain a reported duration.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `boottrace collect` | Collect current boot evidence and save JSON snapshot |
+| `boottrace inspect [snapshot]` | Summarize a saved snapshot (`latest` by default) |
+| `boottrace timeline [snapshot]` | Display normalized events and timestamp anomalies |
+| `boottrace compare <boot-a> <boot-b>` | Compare two snapshots |
+| `boottrace fingerprint [snapshot]` | Generate a deterministic SHA-256 fingerprint |
+| `boottrace regressions [baseline candidate]` | Compare the latest two snapshots or the selected pair |
+| `boottrace report [snapshot]` | Write a self-contained HTML/SVG report |
+
+Use `--json` on collection, inspection, timeline, fingerprint and comparison commands for machine-readable output. The `report` command supports `--format html` (default) and `--format json`.
+
+For a previous journal boot, `boottrace collect --boot -1` selects the previous boot in `journalctl`. When exactly one journal boot ID is present, that ID becomes the snapshot ID; `platform.collection_context.runtime_boot_id` records the currently running kernel boot ID. `/proc`, active modules, EFI and systemd unit state still describe the currently running system, which is also stated in the collection context. Do not interpret those live measurements as historical data. For accurate cross-boot comparisons, collect each boot while it is running and retain its snapshot.
+
+## Data sources and confidence
+
+| Source | Data | Typical access | Confidence |
+|---|---|---|---|
+| `/proc` and `uname` | Boot ID, kernel, command line, uptime, loaded modules | Unprivileged | Directly measured current-kernel metadata |
+| `dmesg` | Kernel initialization and driver messages | May require root or `kernel.dmesg_restrict=0` | Directly observed kernel messages; timestamps are kernel-relative when emitted in raw format |
+| `journalctl` | Service/system messages and boot-relative monotonic timestamps | Current user must have journal access | Directly observed journal entries |
+| `systemd-analyze time` | Stage durations reported by systemd | systemd host | Directly reported by systemd; stage availability varies by firmware/loader |
+| `systemd-analyze blame` | Unit startup durations | systemd host | Systemd's accounting, not additive critical-path time |
+| `systemd-analyze critical-chain` | Dependency chain and activation ordering | systemd host | Systemd's critical-chain representation |
+| `systemctl list-units` | Current service inventory and failed state | systemd host | Current manager state; historical state may be absent |
+| EFI variable directory | EFI presence and boot-variable names/counts | May require elevated access | Firmware metadata only; variable values are not dumped |
+| TPM event log files | ASCII measurement summaries (record count, PCR/event-type counts, digest lengths) and binary-log metadata | Often requires elevated access | ASCII record metadata is parsed without payloads; binary event interpretation is not implemented |
+
+The values `firmware` and `loader` in `systemd-analyze time` are surfaced only if systemd explicitly reports them. Their absence is not treated as zero. EFI/TPM event-log availability does not by itself provide boot-stage timestamps. The ASCII TPM measurement log is summarized without exposing event payloads; binary log decoding is not yet implemented.
+
+### Non-systemd systems
+
+The kernel, `/proc`, `dmesg` and firmware collectors are independent of systemd. On a non-systemd machine, the init-system identity is inferred from `/proc/1/exe` and systemd-specific sources are marked `not_present` or unavailable. No init-specific startup timing is fabricated. Additional init-specific plugins can be added without changing the snapshot format.
+
+## Safety and privacy
+
+Boottrace is read-only. It does not write EFI variables, bootloader configuration, kernel parameters, service state or system configuration. It does not run commands through a shell. It does not automatically request root privileges. Some kernel logs, journals, EFI metadata and TPM files may be unavailable to an unprivileged user; that limitation is recorded in the snapshot. If needed, run the individual read-only collectors with an appropriately authorized account rather than granting broad persistent privileges.
+
+Snapshots and reports can contain hostnames, kernel command-line values, service names and log messages. Review and redact them before publishing or sharing. The local store and generated report files use owner-only permissions where supported.
+
+## Data model
+
+Snapshots are versioned JSON (`schema_version`). Events carry a stage, source, confidence (`measured` or `inferred`), optional monotonic timestamp, severity and optional unit/dependency metadata. Log-derived stage labels are explicitly marked as classified from the message; an absent timestamp remains `null`. The snapshot's `completeness.stage_assessment` distinguishes measured timing, observed log evidence, not-observed stages, non-applicable collectors and unavailable sources. The timeline flags negative, non-finite and implausible timestamp ranges without silently rewriting them.
+
+The fingerprint intentionally excludes volatile data such as capture time and boot ID. It includes the kernel, boot command line, init system, firmware metadata, loaded driver inventory, service inventory and available stage durations. Therefore a digest change indicates a changed observed fingerprint, not necessarily a performance regression.
+
+## Development and tests
+
+```sh
+python -m pytest
+python -m boottrace --help
+```
+
+Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, comparison thresholds and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
+
+## Limitations
+
+- Hardware-specific firmware telemetry is highly platform-dependent. Boottrace intentionally does not reverse-engineer opaque vendor logs or infer firmware elapsed time from userspace start time.
+- `dmesg` access is controlled by kernel policy and may be restricted.
+- systemd timing semantics and available `systemd-analyze` fields vary by version and bootloader/firmware implementation.
+- Current service inventory describes the current system manager state. Journal events may describe a selected past boot; do not treat these as synchronized sources for a historical boot collection.
+- Critical-chain output is retained as parsed dependency evidence. Its first target activation time is exposed as a `critical_path_estimate`; this is a systemd-derived estimate, not a mathematically exact global critical path when source data is incomplete.
+- Driver additions/removals are observations, not automatic diagnoses. An absent module can be built into the kernel, unloaded intentionally or unavailable by design.
+
+
+## Runtime validation notes
+
+The implementation was exercised in the available Linux container (x86_64, kernel `6.18.64`, PID 1 `supervisord`). `/proc` metadata and the loaded-module/sysfs inventory were readable. `dmesg` was correctly marked unavailable because the kernel returned `Operation not permitted`; the journal interface returned no entries; PID 1 was correctly identified as non-systemd even though systemd client utilities were present; EFI and TPM interfaces were absent. This environment is not bare-metal firmware validation, so no UEFI timing or TPM event-log availability is claimed. The CI matrix additionally runs the synthetic test suite on Ubuntu and Debian Bookworm.

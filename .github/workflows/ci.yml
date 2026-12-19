@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    name: Ubuntu · Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install project and test dependencies
+        run: python -m pip install --upgrade pip pytest && python -m pip install -e .
+      - name: Run tests
+        run: python -m pytest -q
+      - name: CLI smoke test
+        run: python -m boottrace --help
+
+  debian:
+    name: Debian Bookworm · Python 3.11
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test in Debian container
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work debian:bookworm-slim sh -eu -c '
+            apt-get update
+            apt-get install -y python3 python3-pip
+            python3 -m pip install --break-system-packages pytest
+            python3 -m pip install --break-system-packages -e .
+            python3 -m pytest -q
+            python3 -m boottrace --help
+          '

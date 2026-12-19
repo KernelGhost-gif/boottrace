@@ -1,0 +1,34 @@
+import json
+from pathlib import Path
+
+from boottrace.cli import main
+from boottrace.model import BootRecord
+from boottrace.storage import store_record
+
+
+def test_cli_inspect_timeline_and_fingerprint(tmp_path: Path, capsys):
+    record = BootRecord.empty("cli-boot", "host")
+    record.kernel = {"release": "6.7"}
+    store_record(record, tmp_path)
+    assert main(["inspect", "latest", "--store-dir", str(tmp_path)]) == 0
+    assert "cli-boot" in capsys.readouterr().out
+    assert main(["fingerprint", "latest", "--store-dir", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["algorithm"] == "sha256"
+    assert main(["timeline", "latest", "--store-dir", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["boot_id"] == "cli-boot"
+
+
+def test_cli_reports_missing_snapshot(tmp_path: Path, capsys):
+    assert main(["inspect", "missing", "--store-dir", str(tmp_path)]) == 2
+    assert "Snapshot not found" in capsys.readouterr().err
+
+
+def test_cli_compare_returns_nonzero_for_new_service_failure(tmp_path: Path, capsys):
+    old = BootRecord.empty("old", "host")
+    new = BootRecord.empty("new", "host")
+    old.services = {"db.service": {"failed": False}}
+    new.services = {"db.service": {"failed": True}}
+    store_record(old, tmp_path)
+    store_record(new, tmp_path)
+    assert main(["compare", "old", "new", "--store-dir", str(tmp_path), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["summary"]["errors"] == 1

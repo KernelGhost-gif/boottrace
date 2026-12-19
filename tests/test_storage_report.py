@@ -1,0 +1,42 @@
+import json
+from pathlib import Path
+
+from boottrace.model import BootEvent, BootRecord
+from boottrace.report import write_html_report, write_json_report
+from boottrace.storage import load_record, store_record
+
+
+def test_snapshot_roundtrip_and_private_permissions(tmp_path: Path):
+    record = BootRecord.empty("boot-123", "host")
+    record.events.append(BootEvent("init", 0.1, "kernel", "dmesg"))
+    location = store_record(record, tmp_path)
+    assert load_record("latest", tmp_path).boot_id == "boot-123"
+    assert load_record("boot-123", tmp_path).events[0].name == "init"
+    if hasattr(location.stat(), "st_mode"):
+        assert location.stat().st_mode & 0o077 == 0
+        assert tmp_path.stat().st_mode & 0o077 == 0
+
+
+def test_invalid_snapshot_identifier_rejected(tmp_path: Path):
+    try:
+        load_record("../etc/passwd", tmp_path)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("path traversal identifier accepted")
+
+
+def test_html_and_json_reports(tmp_path: Path):
+    record = BootRecord.empty("report-1", "machine")
+    record.kernel = {"release": "6.8.0"}
+    record.stage_durations = {"kernel": 2.5}
+    record.events = [BootEvent("kernel_message", 0.5, "kernel", "dmesg", message="hello <world>")]
+    html_file = write_html_report(record, tmp_path / "report.html")
+    json_file = write_json_report(record, tmp_path / "report.json")
+    html_text = html_file.read_text()
+    assert "<svg" in html_text
+    assert "hello &lt;world&gt;" in html_text
+    assert html_file.stat().st_mode & 0o077 == 0
+    payload = json.loads(json_file.read_text())
+    assert payload["fingerprint"]["algorithm"] == "sha256"
+    assert payload["timeline"]["events"][0]["name"] == "kernel_message"

@@ -1,0 +1,162 @@
+"""Optional systemd timing, unit inventory, and dependency collectors."""
+
+from __future__ import annotations
+
+import re
+
+from boottrace.model import BootEvent, BootRecord
+from .base import run_readonly
+
+DURATION = re.compile(r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|min)")
+
+
+def _seconds(value: str, unit: str) -> float:
+    number = float(value)
+    return number / 1000 if unit == "ms" else number * 60 if unit == "min" else number
+
+
+def collect_systemd(record: BootRecord) -> None:
+    detected_init = _detect_init_system()
+    record.init_system = detected_init
+    if detected_init != "systemd":
+        record.sources["systemd"] = {
+            "status": "not_running", "detected_pid1": detected_init,
+            "privileged": False,
+        }
+        record.completeness["systemd_timings"] = f"unavailable: PID 1 is {detected_init}, not systemd"
+        return
+    version = run_readonly(["systemctl", "--version"], timeout=4)
+    if not version.ok:
+        record.sources["systemd"] = {
+            "status": "tools_missing", "reason": version.error or "systemctl is unavailable",
+            "detected_pid1": detected_init, "privileged": False,
+        }
+        record.completeness["systemd_timings"] = "unavailable: systemd command-line tools are missing"
+        return
+    version_line = version.stdout.splitlines()[0] if version.stdout.splitlines() else "unknown version"
+    record.sources["systemd"] = {"status": "available", "version": version_line, "privileged": False}
+
+    timing = run_readonly(["systemd-analyze", "time"], timeout=12)
+    if timing.ok:
+        record.stage_durations.update(parse_systemd_time(timing.stdout))
+        record.sources["systemd_analyze_time"] = {"status": "collected"}
+        for stage, duration in record.stage_durations.items():
+            record.events.append(BootEvent(
+                name="stage_duration", timestamp=None, stage=stage,
+                source="systemd-analyze time", confidence="measured", duration=duration,
+                message=f"systemd-analyze reports {stage}: {duration:.3f}s",
+            ))
+    else:
+        record.sources["systemd_analyze_time"] = {"status": "unavailable", "reason": timing.error}
+
+    blame = run_readonly(["systemd-analyze", "blame", "--no-pager"], timeout=15)
+    if blame.ok:
+        record.services.update(parse_blame(blame.stdout))
+        record.sources["systemd_blame"] = {"status": "collected", "unit_count": len(record.services)}
+    else:
+        record.sources["systemd_blame"] = {"status": "unavailable", "reason": blame.error}
+
+    chain = run_readonly(["systemd-analyze", "critical-chain", "--no-pager"], timeout=15)
+    if chain.ok:
+        record.critical_chain = parse_critical_chain(chain.stdout)
+        if record.critical_chain and record.critical_chain[0].get("activated_at_seconds") is not None:
+            record.stage_durations["critical_path_estimate"] = float(record.critical_chain[0]["activated_at_seconds"])
+        record.sources["systemd_critical_chain"] = {"status": "collected", "unit_count": len(record.critical_chain)}
+    else:
+        record.sources["systemd_critical_chain"] = {"status": "unavailable", "reason": chain.error}
+
+    units = run_readonly([
+        "systemctl", "list-units", "--all", "--type=service", "--no-pager", "--plain", "--no-legend",
+    ], timeout=20)
+    if units.ok:
+        for line in units.stdout.splitlines():
+            fields = line.split(None, 4)
+            if len(fields) >= 4:
+                name, load, active, sub = fields[:4]
+                record.services.setdefault(name, {}).update({
+                    "load": load, "active": active, "sub": sub,
+                    "failed": active == "failed" or sub == "failed",
+                })
+        record.sources["systemd_units"] = {"status": "collected", "unit_count": len(record.services)}
+    else:
+        record.sources["systemd_units"] = {"status": "unavailable", "reason": units.error}
+
+    for name, details in record.services.items():
+        if details.get("failed"):
+            record.events.append(BootEvent(
+                name="service_failure", timestamp=None, stage="services", source="systemctl",
+                confidence="measured", severity="error", unit=name,
+                message=f"Service unit {name} is failed",
+            ))
+
+
+def parse_systemd_time(output: str) -> dict[str, float]:
+    """Extract only explicitly labelled duration terms; do not infer firmware."""
+    labels = {
+        "kernel": "kernel", "initrd": "initramfs", "userspace": "userspace",
+        "firmware": "firmware", "loader": "bootloader",
+    }
+    result: dict[str, float] = {}
+    for label, stage in labels.items():
+        match = re.search(rf"(?P<duration>{DURATION.pattern})\s*\({label}\)", output, re.I)
+        if match:
+            duration = DURATION.search(match.group("duration"))
+            if duration:
+                result[stage] = _seconds(duration.group("value"), duration.group("unit"))
+    total_part = output.rsplit("=", 1)[-1]
+    total = DURATION.search(total_part)
+    if total:
+        result["total_reported"] = _seconds(total.group("value"), total.group("unit"))
+    return result
+
+
+def parse_blame(output: str) -> dict[str, dict[str, object]]:
+    result: dict[str, dict[str, object]] = {}
+    for line in output.splitlines():
+        match = re.match(r"\s*(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|s|min)\s+(?P<name>\S+)", line)
+        if match:
+            result[match.group("name")] = {
+                "duration_seconds": _seconds(match.group("value"), match.group("unit")),
+                "source": "systemd-analyze blame",
+            }
+    return result
+
+
+def parse_critical_chain(output: str) -> list[dict[str, object]]:
+    result: list[dict[str, object]] = []
+    unit_re = re.compile(r"(?P<unit>[\w@.\\:-]+\.(?:target|service|socket|mount|path|timer))")
+    for line in output.splitlines():
+        match = unit_re.search(line)
+        if not match:
+            continue
+        rest = line[match.end():]
+        durations = list(DURATION.finditer(rest))
+        prefix = line[:match.start()]
+        result.append({
+            "unit": match.group("unit"),
+            "depth": prefix.count("│") + prefix.count("|") + prefix.count("└") + prefix.count("├"),
+            "activated_at_seconds": _seconds(durations[0].group("value"), durations[0].group("unit")) if durations else None,
+            "activation_duration_seconds": _seconds(durations[1].group("value"), durations[1].group("unit")) if len(durations) > 1 else None,
+            "raw": line.strip(),
+        })
+    for index, item in enumerate(result):
+        item["dependency"] = result[index + 1]["unit"] if index + 1 < len(result) else None
+    return result
+
+
+def _detect_init_system() -> str:
+    """Identify the actual PID 1 executable, not merely installed systemd tools."""
+    from pathlib import Path
+
+    comm = ""
+    try:
+        comm = Path("/proc/1/comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    try:
+        executable = Path("/proc/1/exe").resolve().name
+    except OSError:
+        executable = ""
+    if comm == "systemd" or executable.startswith("systemd"):
+        return "systemd"
+    return comm or executable or "unknown"
