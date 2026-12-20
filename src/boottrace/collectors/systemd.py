@@ -207,7 +207,7 @@ def _critical_chain_timing(rest: str) -> tuple[float | None, float | None]:
         consumed = first.end()
         # systemd may render an activation timestamp as "1min 20.123s".
         if first.group("unit") == "min":
-            second = DURATION.match(timing_text, consumed)
+            second = DURATION.search(timing_text, consumed)
             if second is not None and second.group("unit") in {"s", "ms"}:
                 if timing_text[consumed:second.start()].isspace():
                     activated_at += _seconds(second.group("value"), second.group("unit"))
