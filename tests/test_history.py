@@ -107,7 +107,8 @@ def test_insufficient_metric_coverage_is_not_treated_as_zero():
                              bootstrap_iterations=100)
     item = metric(result)
     assert item["status"] == "insufficient_samples"
-    assert item["candidate"]["median"] is None
+    assert item["candidate"]["median"] == 10.0
+    assert item["sample_counts"]["candidate"] == 1
     assert item["classification"] == "insufficient_data"
 
 
