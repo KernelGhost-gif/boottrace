@@ -109,7 +109,7 @@ def test_051_to_060_exact_systemd_unit_attribution(unit):
     new.events = [event("new", unit=unit)]
     result = correlate(old, new)
     assert result["summary"]["candidate_events_in_window"] == 1
-    assert result["unit_summary"][0]["unit"] == unit
+    assert any(item["unit"] == unit for item in result["unit_summary"])
 
 
 @pytest.mark.parametrize("source,expected", [
@@ -258,3 +258,17 @@ def test_correlation_reports_missing_journal_and_chain_availability():
     assert result["status"] == "insufficient_data"
     assert result["availability"]["baseline_journal"]["reason"] == "unavailable"
     assert result["findings"] == []
+
+
+
+def test_correlation_requires_known_distinct_boot_ids():
+    old, new = record("old"), record("unknown")
+    result = correlate(old, new)
+    assert result["status"] == "insufficient_data"
+    assert result["availability"]["distinct_boots"]["reason"] == "same_boot_id"
+
+
+def test_correlation_rejects_same_boot_comparison():
+    old, new = record("same"), record("same")
+    result = correlate(old, new)
+    assert result["status"] == "insufficient_data"

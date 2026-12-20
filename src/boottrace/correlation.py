@@ -33,7 +33,10 @@ def normalize_message(message: Any) -> str:
     value = _UUID.sub("<uuid>", value)
     value = _HEX.sub("<hex>", value)
     value = _CLOCK.sub("<time>", value)
-    value = _PID.sub(lambda match: f"{match.group(1).lower()}=<pid>", value)
+    value = _PID.sub(
+        lambda match: f"{match.group(1).lower()}{'=' if '=' in match.group(0) else ' '}<pid>",
+        value,
+    )
     value = _DURATION.sub("<duration>", value)
     return re.sub(r"\s+", " ", value)
 
@@ -182,11 +185,16 @@ def compare_journal_evidence(
     common_units = sorted(set(baseline_anchors) & set(candidate_anchors))
     baseline_available, baseline_reason = _source_available(baseline, "journal")
     candidate_available, candidate_reason = _source_available(candidate, "journal")
-    chain_available = chain_comparison.get("status") == "comparable"
+    chain_available = (
+        chain_comparison.get("status") == "comparable"
+        and bool(baseline_anchors) and bool(candidate_anchors)
+        and not _historical(baseline) and not _historical(candidate)
+    )
+    known_baseline_boot = baseline.boot_id not in {"", "unknown"}
+    known_candidate_boot = candidate.boot_id not in {"", "unknown"}
     different_boots = (
-        baseline.boot_id != candidate.boot_id
-        or baseline.boot_id in {"", "unknown"}
-        or candidate.boot_id in {"", "unknown"}
+        known_baseline_boot and known_candidate_boot
+        and baseline.boot_id != candidate.boot_id
     )
     same_host = bool(baseline.hostname and baseline.hostname == candidate.hostname)
     availability = {
