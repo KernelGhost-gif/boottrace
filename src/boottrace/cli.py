@@ -50,6 +50,14 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument("--store-dir", type=Path, default=DEFAULT_STORE)
     compare_parser.add_argument("--absolute-threshold", type=float, default=1.0, metavar="SECONDS")
     compare_parser.add_argument("--relative-threshold", type=float, default=0.15, metavar="FRACTION")
+    compare_parser.add_argument(
+        "--journal-window-seconds", type=float, default=15.0, metavar="SECONDS",
+        help="monotonic journal-event window around unit activation (default: 15)",
+    )
+    compare_parser.add_argument(
+        "--journal-min-severity", choices=("info", "warning", "error"), default="warning",
+        help="minimum journal severity to correlate (default: warning)",
+    )
     compare_parser.add_argument("--json", action="store_true")
 
     regress = sub.add_parser("regressions", help="Analyze the latest two snapshots or two selected boots")
@@ -58,6 +66,14 @@ def build_parser() -> argparse.ArgumentParser:
     regress.add_argument("--store-dir", type=Path, default=DEFAULT_STORE)
     regress.add_argument("--absolute-threshold", type=float, default=1.0, metavar="SECONDS")
     regress.add_argument("--relative-threshold", type=float, default=0.15, metavar="FRACTION")
+    regress.add_argument(
+        "--journal-window-seconds", type=float, default=15.0, metavar="SECONDS",
+        help="monotonic journal-event window around unit activation (default: 15)",
+    )
+    regress.add_argument(
+        "--journal-min-severity", choices=("info", "warning", "error"), default="warning",
+        help="minimum journal severity to correlate (default: warning)",
+    )
     regress.add_argument("--json", action="store_true")
 
     report = sub.add_parser("report", help="Generate a standalone HTML/SVG or JSON report")
@@ -146,8 +162,13 @@ def main(argv: list[str] | None = None) -> int:
                 new = load_record(snapshots[-1])
             else:
                 raise ValueError("Provide both baseline and candidate, or neither.")
-            data = compare(old, new, absolute_threshold=args.absolute_threshold,
-                           relative_threshold=args.relative_threshold)
+            data = compare(
+                old, new,
+                absolute_threshold=args.absolute_threshold,
+                relative_threshold=args.relative_threshold,
+                journal_window_seconds=args.journal_window_seconds,
+                journal_minimum_severity=args.journal_min_severity,
+            )
             if args.json:
                 _emit(data)
             else:
@@ -241,6 +262,24 @@ def _print_regressions(data: dict[str, Any]) -> None:
                 f"baseline={availability.get('baseline', {}).get('reason')}, "
                 f"candidate={availability.get('candidate', {}).get('reason')}"
             )
+    journal = data.get("journal_correlation", {})
+    if journal:
+        print(f"Journal correlation: {journal.get('status', 'unknown')}")
+        summary = journal.get("summary", {})
+        if journal.get("status") == "comparable":
+            print(
+                f"  Shared units: {summary.get('shared_units_analyzed', 0)} · "
+                f"events in activation windows: "
+                f"{summary.get('baseline_events_in_window', 0)} → "
+                f"{summary.get('candidate_events_in_window', 0)}"
+            )
+            print(
+                f"  Increased error/warning signatures: "
+                f"{summary.get('new_error_signatures', 0)}/"
+                f"{summary.get('new_warning_signatures', 0)}"
+            )
+        else:
+            print("  Journal event correlation unavailable for this snapshot pair.")
 
 
 

@@ -399,3 +399,32 @@ def test_compare_critical_chains_records_missing_timing_coverage():
     result = compare(old, new)["critical_chain_comparison"]
     assert result["timing"]["missing_activation_time"] == ["worker.service"]
     assert result["timing"]["missing_activation_duration"] == ["default.target", "worker.service"]
+
+
+
+def test_compare_includes_journal_dependency_correlation():
+    from boottrace.model import BootEvent
+    old, new = record("old-journal"), record("new-journal")
+    for item in (old, new):
+        item.critical_chain = [
+            {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": "api.service"},
+            {"unit": "api.service", "activated_at_seconds": 10.0, "dependency": None},
+        ]
+        item.sources["systemd_critical_chain"] = {"status": "collected"}
+        item.sources["journal"] = {"status": "collected"}
+    old.events = [
+        BootEvent("failure", 9.0, "userspace", "journal", severity="error",
+                  message="worker failed", unit="api.service",
+                  metadata={"boot_id": "old-journal", "timestamp_confidence": "measured"})
+    ]
+    new.events = [
+        BootEvent("failure", 9.5, "userspace", "journal", severity="error",
+                  message="worker failed", unit="api.service",
+                  metadata={"boot_id": "new-journal", "timestamp_confidence": "measured"}),
+        BootEvent("failure", 10.5, "userspace", "journal", severity="error",
+                  message="worker failed", unit="api.service",
+                  metadata={"boot_id": "new-journal", "timestamp_confidence": "measured"}),
+    ]
+    result = compare(old, new)
+    assert result["journal_correlation"]["summary"]["new_error_signatures"] == 1
+    assert any(item["kind"] == "journal_error_near_activation" for item in result["regressions"])

@@ -90,3 +90,27 @@ def test_html_report_renders_cross_boot_critical_chain_comparison(tmp_path: Path
     assert "Critical-chain comparison" in rendered
     assert "critical_chain_target_delay" in rendered
     assert "critical_chain_unit_delay" in rendered
+
+
+
+def test_json_report_embeds_journal_correlation_between_boots(tmp_path: Path):
+    baseline = BootRecord.empty("old-json-correlation", "host")
+    candidate = BootRecord.empty("new-json-correlation", "host")
+    for record in (baseline, candidate):
+        record.critical_chain = [{"unit": "default.target", "activated_at_seconds": 20.0}]
+        record.sources["systemd_critical_chain"] = {"status": "collected"}
+        record.sources["journal"] = {"status": "collected"}
+    output = write_json_report(candidate, tmp_path / "correlation.json", baseline)
+    payload = json.loads(output.read_text())
+    assert payload["comparison"]["journal_correlation"]["status"] == "comparable"
+
+
+def test_html_report_embeds_journal_correlation_between_boots(tmp_path: Path):
+    baseline = BootRecord.empty("old-html-correlation", "host")
+    candidate = BootRecord.empty("new-html-correlation", "host")
+    for record in (baseline, candidate):
+        record.critical_chain = [{"unit": "default.target", "activated_at_seconds": 20.0}]
+        record.sources["systemd_critical_chain"] = {"status": "collected"}
+        record.sources["journal"] = {"status": "collected"}
+    output = write_html_report(candidate, tmp_path / "correlation.html", baseline)
+    assert "Journal-to-dependency correlation" in output.read_text()

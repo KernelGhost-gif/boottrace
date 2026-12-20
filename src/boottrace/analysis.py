@@ -8,6 +8,7 @@ import math
 from typing import Any
 
 from boottrace.model import BootRecord
+from boottrace.correlation import compare_journal_evidence
 
 
 def _finite_number(value: Any) -> bool:
@@ -360,7 +361,8 @@ def compare_critical_chains(
 
 def compare(
     old: BootRecord, new: BootRecord, *, absolute_threshold: float = 1.0,
-    relative_threshold: float = 0.15,
+    relative_threshold: float = 0.15, journal_window_seconds: float = 15.0,
+    journal_minimum_severity: str = "warning",
 ) -> dict[str, Any]:
     if (
         not _finite_number(absolute_threshold) or not _finite_number(relative_threshold)
@@ -494,6 +496,12 @@ def compare(
         relative_threshold=relative_threshold,
     )
     regressions.extend(chain_comparison["findings"])
+    journal_correlation = compare_journal_evidence(
+        old, new, chain_comparison,
+        window_seconds=journal_window_seconds,
+        minimum_severity=journal_minimum_severity,
+    )
+    regressions.extend(journal_correlation["findings"])
 
     old_counts = _initialization_failures(old)
     new_counts = _initialization_failures(new)
@@ -511,6 +519,7 @@ def compare(
         "thresholds": {"absolute_seconds": absolute_threshold, "relative_fraction": relative_threshold},
         "stage_deltas": stage_deltas, "driver_changes": {"added": added, "removed": removed},
         "critical_chain_comparison": chain_comparison,
+        "journal_correlation": journal_correlation,
         "scope": {
             "configuration_metadata_comparable": metadata_comparable,
             "note": (

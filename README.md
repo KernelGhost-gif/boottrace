@@ -11,6 +11,7 @@
 - Correlation of systemd blame durations with critical-chain membership, with chain-local delay candidates kept distinct from off-path slow units.
 - `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
 - Cross-boot critical-chain topology and timing comparison, including target activation shifts, unit activation-duration regressions, dependency-edge changes and path membership.
+- Journal-to-dependency correlation for exact systemd unit matches, measured monotonic timestamps and configurable activation windows.
 - Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
 - Evidence-ranked boot diagnosis with source-linked findings, actionable collection checks and explicit confidence levels.
 - Stable SHA-256 fingerprints for kernel/build configuration, command line, init system, firmware metadata, drivers, service inventory and reported timings.
@@ -48,7 +49,7 @@ boottrace regressions
 boottrace report <newer-boot-id> --baseline <older-boot-id> --output comparison.html
 ```
 
-The regression detector defaults to a stage-delay threshold of at least **1 second and 15%**. Tune it with `--absolute-threshold` and `--relative-threshold` (fraction, e.g. `0.10` for 10%). A stage is compared only when both snapshots contain a reported duration. When both snapshots include usable systemd critical-chain data, `compare` also reports units and dependency edges added or removed, target/order changes, target activation shifts and per-unit activation-duration regressions. Timing regressions use the same absolute and relative thresholds; missing timings remain unavailable rather than being treated as zero.
+The regression detector defaults to a stage-delay threshold of at least **1 second and 15%**. Tune it with `--absolute-threshold` and `--relative-threshold` (fraction, e.g. `0.10` for 10%). Journal correlation defaults to a 15-second window around each shared unit's activation and warning-or-higher severity; configure it with `--journal-window-seconds` and `--journal-min-severity`. A stage is compared only when both snapshots contain a reported duration. When both snapshots include usable systemd critical-chain data, `compare` also reports units and dependency edges added or removed, target/order changes, target activation shifts and per-unit activation-duration regressions. Timing regressions use the same absolute and relative thresholds; missing timings remain unavailable rather than being treated as zero.
 
 ## Commands
 
@@ -57,7 +58,7 @@ The regression detector defaults to a stage-delay threshold of at least **1 seco
 | `boottrace collect` | Collect current boot evidence and save JSON snapshot |
 | `boottrace inspect [snapshot]` | Summarize a saved snapshot (`latest` by default) |
 | `boottrace timeline [snapshot]` | Display normalized events and timestamp anomalies |
-| `boottrace compare <boot-a> <boot-b>` | Compare stage timings, service state and systemd critical-chain topology/timing |
+| `boottrace compare <boot-a> <boot-b>` | Compare stage timings, service state, critical-chain topology/timing and journal evidence near unit activation |
 | `boottrace fingerprint [snapshot]` | Generate a deterministic SHA-256 fingerprint |
 | `boottrace diagnose [snapshot]` | Rank observed failures, timing signals and collector gaps |
 | `boottrace regressions [baseline candidate]` | Compare the latest two snapshots or the selected pair |
@@ -99,6 +100,14 @@ Snapshots are versioned JSON (`schema_version`). Events carry a stage, source, c
 
 The fingerprint intentionally excludes volatile data such as capture time and boot ID. It includes the kernel, boot command line, init system, firmware metadata, loaded driver inventory, service inventory and available stage durations. Therefore a digest change indicates a changed observed fingerprint, not necessarily a performance regression.
 
+## Journal-to-dependency correlation
+
+The compare and regressions commands correlate warning/error journal signatures only when an event names an exact systemd unit, has a measured monotonic timestamp, belongs to the selected boot and falls within the configured window around that unit's activation in both captured critical-chain snapshots. Dynamic UUIDs, hexadecimal addresses, clock strings, PIDs and duration values are normalized before message-signature comparison.
+
+Use --journal-window-seconds 20 to widen the window or --journal-min-severity info to include informational messages. Results include per-unit event counts, normalized signature deltas, relative-to-activation offsets, skipped-event reasons and bounded finding output. Events without unit attribution, matching boot IDs, usable timestamps or shared activation anchors are excluded and counted. Only exact unit identifiers are correlated; messages are never assigned to a unit by keyword guessing.
+
+A new or more frequent error-class signature near unit activation is a temporal association, not proof that the event or dependency caused the delay. The analysis cannot reconstruct systemd's full parallel job graph, establish external I/O causation, or compare a historical-journal snapshot against current-host systemd state. Review the surrounding journal and dependency records before acting.
+
 ## Development and tests
 
 ```sh
@@ -106,7 +115,7 @@ python -m pytest
 python -m boottrace --help
 ```
 
-Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, cross-boot critical-chain topology/timing comparison, comparison thresholds, evidence-ranked diagnosis and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
+Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, cross-boot critical-chain topology/timing comparison, a 100-case journal-correlation matrix, comparison thresholds, evidence-ranked diagnosis and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
 
 ## Limitations
 

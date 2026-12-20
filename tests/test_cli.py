@@ -93,3 +93,40 @@ def test_cli_compare_json_exposes_chain_diagnostics(tmp_path: Path, capsys):
     assert main(["compare", "old-json", "new-json", "--store-dir", str(tmp_path), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["critical_chain_comparison"]["timing"]["target_activation"]["delta_seconds"] == 4.0
+
+
+
+def test_cli_compare_accepts_journal_correlation_options(tmp_path: Path, capsys):
+    old = BootRecord.empty("old-correlation", "host")
+    new = BootRecord.empty("new-correlation", "host")
+    for record in (old, new):
+        record.critical_chain = [{"unit": "default.target", "activated_at_seconds": 20.0}]
+        record.sources["systemd_critical_chain"] = {"status": "collected"}
+        record.sources["journal"] = {"status": "collected"}
+    store_record(old, tmp_path)
+    store_record(new, tmp_path)
+    assert main([
+        "compare", "old-correlation", "new-correlation", "--store-dir", str(tmp_path),
+        "--journal-window-seconds", "20", "--journal-min-severity", "error", "--json",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["journal_correlation"]["parameters"]["window_seconds"] == 20.0
+    assert payload["journal_correlation"]["parameters"]["minimum_severity"] == "error"
+
+
+def test_cli_regressions_accepts_journal_correlation_options(tmp_path: Path, capsys):
+    old = BootRecord.empty("old-regressions", "host")
+    new = BootRecord.empty("new-regressions", "host")
+    for record in (old, new):
+        record.critical_chain = [{"unit": "default.target", "activated_at_seconds": 20.0}]
+        record.sources["systemd_critical_chain"] = {"status": "collected"}
+        record.sources["journal"] = {"status": "collected"}
+    store_record(old, tmp_path)
+    store_record(new, tmp_path)
+    assert main([
+        "regressions", "old-regressions", "new-regressions", "--store-dir", str(tmp_path),
+        "--journal-window-seconds", "8", "--journal-min-severity", "info", "--json",
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["journal_correlation"]["parameters"]["window_seconds"] == 8.0
+    assert payload["journal_correlation"]["parameters"]["minimum_severity"] == "info"
