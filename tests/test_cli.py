@@ -5,6 +5,8 @@ from boottrace.cli import main
 from boottrace.model import BootRecord
 from boottrace.storage import store_record
 
+import os
+
 
 def test_cli_inspect_timeline_and_fingerprint(tmp_path: Path, capsys):
     record = BootRecord.empty("cli-boot", "host")
@@ -130,3 +132,54 @@ def test_cli_regressions_accepts_journal_correlation_options(tmp_path: Path, cap
     payload = json.loads(capsys.readouterr().out)
     assert payload["journal_correlation"]["parameters"]["window_seconds"] == 8.0
     assert payload["journal_correlation"]["parameters"]["minimum_severity"] == "info"
+
+
+
+def test_cli_history_json_reports_persistent_regressions(tmp_path: Path, capsys):
+    for index, value in enumerate([10.0, 10.0, 10.0, 15.0, 15.0, 15.0]):
+        record = BootRecord.empty(f"history-{index}", "host")
+        record.kernel = {"release": "6.8.1"}
+        record.init_system = "systemd"
+        record.platform = {"architecture": "x86_64", "os_release": {"ID": "linux"}}
+        record.stage_durations["userspace"] = value
+        path = store_record(record, tmp_path)
+        os.utime(path, ns=(index * 1_000_000_000, index * 1_000_000_000))
+    assert main([
+        "history", "--store-dir", str(tmp_path), "--limit", "6",
+        "--baseline-window", "3", "--candidate-window", "3",
+        "--bootstrap-iterations", "100", "--json",
+    ]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["persistent_regressions"] == 1
+    assert payload["cohorts"][0]["metrics"][0]["classification"] == "persistent_regression"
+
+
+def test_cli_history_validates_snapshot_limit(tmp_path: Path, capsys):
+    assert main(["history", "--store-dir", str(tmp_path), "--limit", "0"]) == 2
+    assert "history limit" in capsys.readouterr().err
+
+
+def test_cli_history_writes_html_and_json_reports(tmp_path: Path, capsys):
+    for index, value in enumerate([10.0, 10.0, 10.0, 12.0, 12.0, 12.0]):
+        record = BootRecord.empty(f"history-report-{index}", "host")
+        record.kernel = {"release": "6.8.1"}
+        record.init_system = "systemd"
+        record.platform = {"architecture": "x86_64", "os_release": {"ID": "linux"}}
+        record.stage_durations["userspace"] = value
+        path = store_record(record, tmp_path)
+        os.utime(path, ns=(index * 1_000_000_000, index * 1_000_000_000))
+    html_path = tmp_path / "history.html"
+    assert main([
+        "history", "--store-dir", str(tmp_path), "--limit", "6",
+        "--baseline-window", "3", "--candidate-window", "3",
+        "--bootstrap-iterations", "100", "--output", str(html_path),
+    ]) == 1
+    assert "Multi-boot history" in html_path.read_text()
+    capsys.readouterr()
+    json_path = tmp_path / "history-report.json"
+    assert main([
+        "history", "--store-dir", str(tmp_path), "--limit", "6",
+        "--baseline-window", "3", "--candidate-window", "3",
+        "--bootstrap-iterations", "100", "--format", "json", "--output", str(json_path),
+    ]) == 1
+    assert json.loads(json_path.read_text())["summary"]["persistent_regressions"] == 1

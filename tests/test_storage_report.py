@@ -2,7 +2,10 @@ import json
 from pathlib import Path
 
 from boottrace.model import BootEvent, BootRecord
-from boottrace.report import write_html_report, write_json_report
+from boottrace.report import (
+    write_history_html_report, write_history_json_report,
+    write_html_report, write_json_report,
+)
 from boottrace.storage import load_record, store_record
 
 
@@ -114,3 +117,28 @@ def test_html_report_embeds_journal_correlation_between_boots(tmp_path: Path):
         record.sources["journal"] = {"status": "collected"}
     output = write_html_report(candidate, tmp_path / "correlation.html", baseline)
     assert "Journal-to-dependency correlation" in output.read_text()
+
+
+
+def test_multi_boot_history_report_writers_are_private_and_serializable(tmp_path: Path):
+    records = []
+    for index, value in enumerate([10.0, 10.0, 10.0, 15.0, 15.0, 15.0]):
+        record = BootRecord.empty(f"history-report-{index}", "host")
+        record.kernel = {"release": "6.8.1"}
+        record.init_system = "systemd"
+        record.platform = {"architecture": "x86_64", "os_release": {"ID": "linux"}}
+        record.stage_durations["userspace"] = value
+        records.append(record)
+    html_path = write_history_html_report(
+        records, tmp_path / "history.html", baseline_window=3,
+        candidate_window=3, bootstrap_iterations=100,
+    )
+    assert "Persistent regressions" in html_path.read_text()
+    assert html_path.stat().st_mode & 0o077 == 0
+    json_path = write_history_json_report(
+        records, tmp_path / "history.json", baseline_window=3,
+        candidate_window=3, bootstrap_iterations=100,
+    )
+    payload = json.loads(json_path.read_text())
+    assert payload["summary"]["persistent_regressions"] == 1
+    assert json_path.stat().st_mode & 0o077 == 0

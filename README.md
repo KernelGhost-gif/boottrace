@@ -12,6 +12,7 @@
 - `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
 - Cross-boot critical-chain topology and timing comparison, including target activation shifts, unit activation-duration regressions, dependency-edge changes and path membership.
 - Journal-to-dependency correlation for exact systemd unit matches, measured monotonic timestamps and configurable activation windows.
+- Multi-boot trend analysis with configuration-aware cohorts, bootstrap confidence intervals, median/MAD outliers and persistent-regression classification.
 - Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
 - Evidence-ranked boot diagnosis with source-linked findings, actionable collection checks and explicit confidence levels.
 - Stable SHA-256 fingerprints for kernel/build configuration, command line, init system, firmware metadata, drivers, service inventory and reported timings.
@@ -62,6 +63,7 @@ The regression detector defaults to a stage-delay threshold of at least **1 seco
 | `boottrace fingerprint [snapshot]` | Generate a deterministic SHA-256 fingerprint |
 | `boottrace diagnose [snapshot]` | Rank observed failures, timing signals and collector gaps |
 | `boottrace regressions [baseline candidate]` | Compare the latest two snapshots or the selected pair |
+| `boottrace history` | Analyze repeated boots, confidence intervals, recurring delays and outliers |
 | `boottrace report [snapshot]` | Write a self-contained HTML/SVG report |
 
 Use `--json` on collection, inspection, timeline, fingerprint and comparison commands for machine-readable output. The `report` command supports `--format html` (default) and `--format json`.
@@ -99,6 +101,22 @@ Snapshots and reports can contain hostnames, kernel command-line values, service
 Snapshots are versioned JSON (`schema_version`). Events carry a stage, source, confidence, optional monotonic timestamp, severity and optional unit/dependency metadata. Kernel/journal timestamps are marked as measured when supplied by the source; stage attribution from free-form log text is separately marked as inferred. An absent timestamp remains `null`. The snapshot's `completeness.stage_assessment` distinguishes measured timing, observed log evidence, not-observed stages, non-applicable collectors and unavailable sources. The timeline flags negative, non-finite and implausible timestamp ranges without silently rewriting them.
 
 The fingerprint intentionally excludes volatile data such as capture time and boot ID. It includes the kernel, boot command line, init system, firmware metadata, loaded driver inventory, service inventory and available stage durations. Therefore a digest change indicates a changed observed fingerprint, not necessarily a performance regression.
+
+## Multi-boot history analysis
+
+Run `boottrace history` after collecting snapshots from several separate boots. By default it analyzes the 24 most recent stored snapshots, compares the preceding five valid boots with the latest three, requires at least three measurements per window, and uses 1,000 deterministic bootstrap resamples for a 95% percentile confidence interval of the median difference.
+
+```sh
+boottrace history
+boottrace history --limit 30 --baseline-window 8 --candidate-window 5 --min-samples 4
+boottrace history --confidence-level 0.99 --bootstrap-iterations 5000 --seed 42 --json
+boottrace history --output history.html
+boottrace history --format json --output history.json
+```
+
+Boots are split into cohorts by hostname, kernel release, init system, architecture, OS ID and kernel command line. Historical-journal selections, unknown boot IDs and duplicate boot IDs are excluded. Stage durations, service blame durations, systemd critical-chain activation times/durations and recurring unit-attributed journal signatures are analyzed independently. Missing data is not converted to zero except for a journal signature on a boot where journal collection is explicitly marked successful.
+
+A persistent regression requires the configured absolute and relative increase thresholds, a bootstrap interval above zero, and an elevated value in at least two thirds of the candidate window. A possible regression meets the timing and interval tests but not the recurrence requirement. MAD outliers are reported separately. These are repeated-measurement signals, not proof of root cause; configuration changes form separate cohorts and journal associations remain non-causal.
 
 ## Journal-to-dependency correlation
 

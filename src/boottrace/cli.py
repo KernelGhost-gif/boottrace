@@ -11,7 +11,11 @@ from typing import Any
 from boottrace import __version__
 from boottrace.analysis import compare, diagnose, fingerprint, timeline
 from boottrace.collectors import collect_all
-from boottrace.report import write_html_report, write_json_report
+from boottrace.history import analyze_history
+from boottrace.report import (
+    write_history_html_report, write_history_json_report,
+    write_html_report, write_json_report,
+)
 from boottrace.storage import DEFAULT_STORE, list_snapshots, load_record, store_record
 
 
@@ -75,6 +79,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="minimum journal severity to correlate (default: warning)",
     )
     regress.add_argument("--json", action="store_true")
+
+    history = sub.add_parser("history", help="Analyze repeated boots with robust trend statistics")
+    history.add_argument("--store-dir", type=Path, default=DEFAULT_STORE)
+    history.add_argument("--limit", type=int, default=24, help="number of most recent snapshots to analyze")
+    history.add_argument("--baseline-window", type=int, default=5, help="older boots in the comparison window")
+    history.add_argument("--candidate-window", type=int, default=3, help="newer boots in the comparison window")
+    history.add_argument("--min-samples", type=int, default=3, help="minimum valid measurements in each window")
+    history.add_argument("--absolute-threshold", type=float, default=1.0, metavar="SECONDS")
+    history.add_argument("--relative-threshold", type=float, default=0.15, metavar="FRACTION")
+    history.add_argument("--confidence-level", type=float, default=0.95)
+    history.add_argument("--bootstrap-iterations", type=int, default=1000)
+    history.add_argument("--seed", type=int, default=0, help="deterministic bootstrap seed")
+    history.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    history.add_argument("--output", type=Path, help="write a standalone history report")
+    history.add_argument("--format", choices=("html", "json"), default="html")
 
     report = sub.add_parser("report", help="Generate a standalone HTML/SVG or JSON report")
     report.add_argument("snapshot", nargs="?", default="latest")
@@ -174,6 +193,37 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _print_regressions(data)
             return 1 if data["summary"]["errors"] else 0
+
+        if args.command == "history":
+            if args.limit < 1:
+                raise ValueError("history limit must be at least 1")
+            snapshots = list_snapshots(args.store_dir)
+            records = [load_record(path) for path in snapshots[-args.limit:]]
+            options = {
+                "baseline_window": args.baseline_window,
+                "candidate_window": args.candidate_window,
+                "min_samples": args.min_samples,
+                "absolute_threshold": args.absolute_threshold,
+                "relative_threshold": args.relative_threshold,
+                "confidence_level": args.confidence_level,
+                "bootstrap_iterations": args.bootstrap_iterations,
+                "seed": args.seed,
+            }
+            if args.output:
+                output = (
+                    write_history_html_report(records, args.output, **options)
+                    if args.format == "html"
+                    else write_history_json_report(records, args.output, **options)
+                )
+                print(output)
+                result = analyze_history(records, **options)
+            else:
+                result = analyze_history(records, **options)
+                if args.json:
+                    _emit(result)
+                else:
+                    _print_history(result)
+            return 1 if result["summary"]["persistent_regressions"] else 0
 
         if args.command == "report":
             record = load_record(args.snapshot, args.store_dir)
@@ -281,6 +331,41 @@ def _print_regressions(data: dict[str, Any]) -> None:
         else:
             print("  Journal event correlation unavailable for this snapshot pair.")
 
+
+
+def _print_history(data: dict[str, Any]) -> None:
+    summary = data["summary"]
+    print(
+        f"History: {data['accepted_count']} accepted / {data['input_count']} input snapshots · "
+        f"{summary['cohort_count']} configuration cohort(s)"
+    )
+    print(
+        f"Persistent regressions: {summary['persistent_regressions']} · "
+        f"possible: {summary['possible_regressions']} · improvements: {summary['improvements']} · "
+        f"MAD outliers: {summary['outlier_count']}"
+    )
+    for cohort in data["cohorts"]:
+        config = cohort["configuration"]
+        print(
+            f"\n[{cohort['status']}] {config['hostname']} · kernel "
+            f"{config['kernel_release']} · init {config['init_system']} · "
+            f"{cohort['sample_count']} boot(s)"
+        )
+        for metric in cohort["metrics"]:
+            if metric["classification"] in {"stable", "below_threshold", "insufficient_data"}:
+                continue
+            change = metric.get("change") or {}
+            interval = change.get("confidence_interval") or {}
+            print(
+                f"  [{metric['classification']}] {metric['metric_id']}: "
+                f"{change.get('delta', 0.0):+.3f} {metric['unit']} "
+                f"(CI {interval.get('lower', 0.0):+.3f} to {interval.get('upper', 0.0):+.3f})"
+            )
+        if cohort["summary"]["metrics_insufficient"]:
+            print(f"  Metrics with insufficient coverage: {cohort['summary']['metrics_insufficient']}")
+    for item in data["excluded"]:
+        print(f"EXCLUDED {item['boot_id']}: {item['reason']}")
+    print(data["interpretation"])
 
 
 def _print_diagnosis(data: dict[str, Any]) -> None:

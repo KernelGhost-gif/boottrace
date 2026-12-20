@@ -5,7 +5,9 @@ from __future__ import annotations
 import html
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
+
+from boottrace.history import analyze_history
 
 from boottrace.analysis import compare, diagnose, fingerprint, timeline
 from boottrace.model import BootRecord
@@ -160,3 +162,86 @@ def _restrict_file(path: Path) -> None:
         path.chmod(0o600)
     except OSError:
         pass
+
+
+
+def write_history_json_report(
+    records: Iterable[BootRecord], output: Path, **options: Any,
+) -> Path:
+    """Write a private machine-readable multi-boot trend report."""
+    payload = analyze_history(records, **options)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    _restrict_file(output)
+    return output
+
+
+def write_history_html_report(
+    records: Iterable[BootRecord], output: Path, **options: Any,
+) -> Path:
+    """Write a standalone HTML report of cohort statistics and regression findings."""
+    payload = analyze_history(records, **options)
+    rows: list[str] = []
+    for cohort in payload["cohorts"]:
+        for metric in cohort["metrics"]:
+            change = metric.get("change") or {}
+            interval = change.get("confidence_interval") or {}
+            rows.append(
+                "<tr>"
+                f"<td>{html.escape(str(cohort['configuration'].get('hostname', 'unknown')))}</td>"
+                f"<td>{html.escape(str(metric['metric_id']))}</td>"
+                f"<td>{html.escape(str(metric['classification']))}</td>"
+                f"<td>{_history_number(change.get('baseline_median'))}</td>"
+                f"<td>{_history_number(change.get('candidate_median'))}</td>"
+                f"<td>{_history_number(change.get('delta'))}</td>"
+                f"<td>{_history_number(interval.get('lower'))} to {_history_number(interval.get('upper'))}</td>"
+                "</tr>"
+            )
+            if len(rows) >= 2000:
+                break
+        if len(rows) >= 2000:
+            break
+    if not rows:
+        rows.append('<tr><td colspan="7">No analyzable repeated-boot metrics are available.</td></tr>')
+    summary = payload["summary"]
+    body = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+    document = f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Boottrace · Multi-boot history</title>
+<style>
+:root{{color-scheme:light dark;font-family:system-ui,sans-serif}}
+body{{max-width:1200px;margin:2rem auto;padding:0 1rem;line-height:1.5}}
+section{{border:1px solid #8885;border-radius:12px;padding:1rem;margin:1rem 0}}
+table{{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}}
+td,th{{text-align:left;border-bottom:1px solid #8885;padding:.45rem;vertical-align:top}}
+pre{{white-space:pre-wrap;overflow-wrap:anywhere}}.muted{{opacity:.7}}
+</style></head><body>
+<h1>Boottrace · Multi-boot history</h1>
+<p class="muted">Repeated observations, configuration-aware cohorts and bootstrap intervals.</p>
+<section><h2>Summary</h2>
+<p>Snapshots: {payload['input_count']} · accepted: {payload['accepted_count']} · excluded: {len(payload['excluded'])}</p>
+<p>Cohorts: {summary['cohort_count']} · persistent regressions: {summary['persistent_regressions']} ·
+possible regressions: {summary['possible_regressions']} · improvements: {summary['improvements']} ·
+MAD outliers: {summary['outlier_count']}</p></section>
+<section><h2>Metric trends</h2>
+<table><thead><tr><th>Host</th><th>Metric</th><th>Classification</th>
+<th>Baseline median</th><th>Candidate median</th><th>Delta</th><th>Bootstrap CI</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table>
+<p class="muted">Showing at most 2,000 metric rows. The full structured result is included below.</p></section>
+<section><h2>Full analysis data</h2><pre>{html.escape(body)}</pre></section>
+<section><h2>Interpretation</h2><p>{html.escape(payload['interpretation'])}</p></section>
+</body></html>\'''
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(document, encoding="utf-8")
+    _restrict_file(output)
+    return output
+
+
+def _history_number(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    return f"{value:.3f}"
