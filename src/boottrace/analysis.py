@@ -314,12 +314,41 @@ def _initialization_failures(record: BootRecord) -> dict[str, int]:
 
 
 
+def _critical_chain_index(record: BootRecord) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Index valid systemd critical-chain rows; retain source availability separately."""
+    raw_chain = record.critical_chain if isinstance(record.critical_chain, list) else []
+    source_collected = _source_details(record, "systemd_critical_chain").get("status") == "collected"
+    indexed: dict[str, dict[str, Any]] = {}
+    for position, raw_item in enumerate(raw_chain, start=1):
+        if not isinstance(raw_item, dict):
+            continue
+        unit = raw_item.get("unit")
+        if not isinstance(unit, str) or not unit.strip():
+            continue
+        dependency = raw_item.get("dependency")
+        indexed.setdefault(unit, {
+            "unit": unit,
+            "position": position,
+            "activated_at_seconds": (
+                raw_item.get("activated_at_seconds")
+                if _valid_duration(raw_item.get("activated_at_seconds")) else None
+            ),
+            "activation_duration_seconds": (
+                raw_item.get("activation_duration_seconds")
+                if _valid_duration(raw_item.get("activation_duration_seconds")) else None
+            ),
+            "dependency": dependency if isinstance(dependency, str) and dependency else None,
+        })
+    return indexed, bool(raw_chain) or source_collected
+
+
 def diagnose(record: BootRecord, *, slow_unit_seconds: float = 5.0) -> dict[str, Any]:
     """Produce evidence-ranked diagnostic findings without asserting unsupported causation."""
     if not _finite_number(slow_unit_seconds) or slow_unit_seconds < 0:
         raise ValueError("slow-unit threshold must be finite and non-negative")
 
     findings: list[dict[str, Any]] = []
+    critical_chain_by_unit, critical_chain_available = _critical_chain_index(record)
     service_inventory_available = (
         _source_details(record, "service_inventory").get("status") == "collected"
         or _source_details(record, "systemd_units").get("status") == "collected"
@@ -387,6 +416,46 @@ def diagnose(record: BootRecord, *, slow_unit_seconds: float = 5.0) -> dict[str,
         duration = details.get("duration_seconds")
         if not _valid_duration(duration) or duration < slow_unit_seconds:
             continue
+        chain_entry = critical_chain_by_unit.get(name)
+        if chain_entry is not None:
+            membership = "on_observed_critical_chain"
+            chain_note = (
+                f" It appears at position {chain_entry['position']} in the captured systemd "
+                "critical chain; membership makes it path-relevant, but does not prove causation."
+            )
+            recommendation = (
+                "Correlate the unit's journal timestamps with its neighboring critical-chain units "
+                "and inspect its declared dependencies; blame durations are not additive."
+            )
+        elif critical_chain_available:
+            membership = "not_on_observed_critical_chain"
+            chain_note = (
+                " It is not present in the captured systemd critical chain, so this observation "
+                "does not show that it delayed the selected target."
+            )
+            recommendation = (
+                "Do not prioritize this unit as a critical-path bottleneck from blame data alone; "
+                "inspect other targets or collect the relevant target's critical chain."
+            )
+        else:
+            membership = "unknown"
+            chain_note = " Critical-chain data is unavailable, so path membership is unknown."
+            recommendation = (
+                "Collect systemd-analyze critical-chain for the relevant target before treating "
+                "this unit as a boot-path contributor; blame durations are not additive."
+            )
+        evidence = {
+            "duration_seconds": duration,
+            "source": details.get("source", "service manager"),
+            "threshold_seconds": slow_unit_seconds,
+            "critical_chain_membership": membership,
+        }
+        if chain_entry is not None:
+            evidence.update({
+                "critical_chain_position": chain_entry["position"],
+                "critical_chain_dependency": chain_entry["dependency"],
+                "critical_chain_activated_at_seconds": chain_entry["activated_at_seconds"],
+            })
         findings.append({
             "kind": "slow_service_start",
             "severity": "info",
@@ -395,15 +464,41 @@ def diagnose(record: BootRecord, *, slow_unit_seconds: float = 5.0) -> dict[str,
             "message": (
                 f"Systemd startup accounting reports {duration:.3f}s for {name}; "
                 "this is a duration observation, not proof that the unit delayed the critical path."
+                + chain_note
+            ),
+            "evidence": evidence,
+            "recommendation": recommendation,
+        })
+
+    for chain_entry in critical_chain_by_unit.values():
+        duration = chain_entry["activation_duration_seconds"]
+        if not _valid_duration(duration) or duration < slow_unit_seconds:
+            continue
+        dependency_text = (
+            f" and depends on {chain_entry['dependency']}"
+            if chain_entry["dependency"] else ""
+        )
+        findings.append({
+            "kind": "critical_chain_delay_candidate",
+            "severity": "info",
+            "confidence": "medium",
+            "subject": chain_entry["unit"],
+            "message": (
+                f"Systemd critical-chain output reports {duration:.3f}s of activation time for "
+                f"{chain_entry['unit']} at position {chain_entry['position']}{dependency_text}. "
+                "This is a chain-local delay candidate, not proof of a global boot bottleneck."
             ),
             "evidence": {
-                "duration_seconds": duration,
-                "source": details.get("source", "service manager"),
+                "source": "systemd-analyze critical-chain",
+                "position": chain_entry["position"],
+                "activated_at_seconds": chain_entry["activated_at_seconds"],
+                "activation_duration_seconds": duration,
+                "depends_on": chain_entry["dependency"],
                 "threshold_seconds": slow_unit_seconds,
             },
             "recommendation": (
-                "Inspect the unit's critical-chain position and dependencies before optimizing it; "
-                "blame durations are not additive."
+                "Compare this unit's journal timestamps with the adjacent chain units and the "
+                "target activation time; investigate the dependency relationship before changing it."
             ),
         })
 

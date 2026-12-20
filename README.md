@@ -8,6 +8,7 @@
 
 - Independent collectors for `/proc`, `dmesg`, `journalctl`, systemd tools, OpenRC, Upstart, runit, s6 and SysV script inventory, plus EFI variable metadata and TPM event-log metadata.
 - A unified event timeline using monotonic timestamps when available, retaining untimed observations rather than assigning fabricated positions.
+- Correlation of systemd blame durations with critical-chain membership, with chain-local delay candidates kept distinct from off-path slow units.
 - `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
 - Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
 - Evidence-ranked boot diagnosis with source-linked findings, actionable collection checks and explicit confidence levels.
@@ -112,7 +113,7 @@ Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing 
 - `dmesg` access is controlled by kernel policy and may be restricted.
 - systemd timing semantics and available `systemd-analyze` fields vary by version and bootloader/firmware implementation.
 - Current service inventory describes the current system manager state. Journal events may describe a selected past boot; do not treat these as synchronized sources for a historical boot collection.
-- Critical-chain output is retained as parsed dependency evidence. Its first target activation time is exposed as a `critical_path_estimate`; this is a systemd-derived estimate, not a mathematically exact global critical path when source data is incomplete.
+- Critical-chain output is retained as parsed dependency evidence. Its first target activation time is exposed as a `critical_path_estimate`; this is a systemd-derived estimate, not a mathematically exact global critical path when source data is incomplete. Units with explicit activation durations on the captured chain are surfaced as chain-local delay candidates; slow `blame` entries outside that chain are not presented as contributors to that target. Neither signal proves a global bottleneck because systemd's displayed chain is not the full parallel job graph.
 - Driver additions/removals are observations, not automatic diagnoses. An absent module can be built into the kernel, unloaded intentionally or unavailable by design.
 
 
@@ -131,4 +132,4 @@ boottrace diagnose <boot-id> --json
 boottrace diagnose --slow-unit-seconds 8
 ```
 
-Confirmed service-manager failures are reported separately from advisory per-unit startup durations. Kernel and journal warnings retain their source/stage evidence. Missing data sources include a targeted permission or availability check; sources intentionally skipped for a historical journal boot are not reported as collection failures. Slow-unit findings are informational only: `systemd-analyze blame` durations are not additive and do not establish critical-path causality. Verify the cited evidence before changing system state.
+Confirmed service-manager failures are reported separately from advisory per-unit startup durations. Kernel and journal warnings retain their source/stage evidence. Missing data sources include a targeted permission or availability check; sources intentionally skipped for a historical journal boot are not reported as collection failures. Slow-unit findings are informational only: `systemd-analyze blame` durations are not additive and do not establish critical-path causality. When systemd critical-chain data is available, Boottrace marks whether a slow unit appears on that observed chain and separately surfaces explicit `+duration` entries as chain-local candidates; a slow unit absent from the chain is not attributed to that target. Compound activation timestamps such as `@1min 20s` are normalized before comparison. These observations do not prove a global bottleneck. Verify the cited evidence before changing system state.

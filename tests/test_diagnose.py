@@ -100,3 +100,65 @@ def test_diagnose_does_not_overstate_inferred_stage_attribution():
     result = diagnose(item)
     finding = next(item for item in result["findings"] if item["kind"] == "boot_log_error")
     assert finding["confidence"] == "medium"
+
+
+
+def test_diagnose_correlates_blame_durations_with_critical_chain_membership():
+    item = record()
+    item.services = {
+        "network.service": {
+            "duration_seconds": 7.0, "source": "systemd-analyze blame",
+        },
+        "metrics.service": {
+            "duration_seconds": 12.0, "source": "systemd-analyze blame",
+        },
+    }
+    item.critical_chain = [
+        {
+            "unit": "graphical.target", "activated_at_seconds": 30.0,
+            "activation_duration_seconds": None, "dependency": "network.service",
+        },
+        {
+            "unit": "network.service", "activated_at_seconds": 20.0,
+            "activation_duration_seconds": 6.5, "dependency": None,
+        },
+    ]
+    item.sources["systemd_critical_chain"] = {"status": "collected"}
+
+    result = diagnose(item, slow_unit_seconds=5.0)
+    slow = {
+        finding["subject"]: finding
+        for finding in result["findings"]
+        if finding["kind"] == "slow_service_start"
+    }
+    assert slow["network.service"]["evidence"]["critical_chain_membership"] == "on_observed_critical_chain"
+    assert slow["network.service"]["evidence"]["critical_chain_position"] == 2
+    assert slow["metrics.service"]["evidence"]["critical_chain_membership"] == "not_on_observed_critical_chain"
+    assert "does not show that it delayed" in slow["metrics.service"]["message"]
+
+    candidate = next(
+        finding for finding in result["findings"]
+        if finding["kind"] == "critical_chain_delay_candidate"
+    )
+    assert candidate["subject"] == "network.service"
+    assert candidate["evidence"]["activation_duration_seconds"] == 6.5
+    assert candidate["evidence"]["depends_on"] is None
+    assert "not proof" in candidate["message"]
+
+
+def test_diagnose_does_not_infer_chain_delay_from_blame_alone():
+    item = record()
+    item.services = {
+        "slow.service": {"duration_seconds": 15.0, "source": "systemd-analyze blame"},
+    }
+    item.critical_chain = [
+        {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": "base.target"},
+        {"unit": "base.target", "activated_at_seconds": 10.0, "dependency": None},
+    ]
+    item.sources["systemd_critical_chain"] = {"status": "collected"}
+    result = diagnose(item)
+    assert "critical_chain_delay_candidate" not in {
+        finding["kind"] for finding in result["findings"]
+    }
+    slow = next(f for f in result["findings"] if f["kind"] == "slow_service_start")
+    assert slow["evidence"]["critical_chain_membership"] == "not_on_observed_critical_chain"

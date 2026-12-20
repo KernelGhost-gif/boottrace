@@ -40,6 +40,13 @@ def test_html_and_json_reports(tmp_path: Path):
     record = BootRecord.empty("report-1", "machine")
     record.kernel = {"release": "6.8.0"}
     record.stage_durations = {"kernel": 2.5}
+    record.critical_chain = [
+        {
+            "unit": "slow.service", "activated_at_seconds": 1.0,
+            "activation_duration_seconds": 6.0, "dependency": None,
+        },
+    ]
+    record.sources["systemd_critical_chain"] = {"status": "collected"}
     record.events = [
         BootEvent("kernel_message", 0.5, "kernel", "dmesg", message="hello <world>"),
         BootEvent("service_failure", None, "services", "systemctl", message="unit failed"),
@@ -57,4 +64,8 @@ def test_html_and_json_reports(tmp_path: Path):
     payload = json.loads(json_file.read_text())
     assert payload["fingerprint"]["algorithm"] == "sha256"
     assert payload["diagnostics"]["boot"]["boot_id"] == "report-1"
+    assert any(
+        item["kind"] == "critical_chain_delay_candidate"
+        for item in payload["diagnostics"]["findings"]
+    )
     assert payload["timeline"]["events"][0]["name"] == "kernel_message"

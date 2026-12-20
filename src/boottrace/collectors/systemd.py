@@ -192,21 +192,50 @@ def parse_blame(output: str) -> dict[str, dict[str, object]]:
     return result
 
 
+def _critical_chain_timing(rest: str) -> tuple[float | None, float | None]:
+    """Parse @activation-time and optional +activation-duration from one chain row."""
+    marker = re.search(r"@", rest)
+    if marker is None:
+        return None, None
+    timing_text = rest[marker.end():]
+    first = DURATION.search(timing_text)
+    if first is None:
+        return None, None
+
+    try:
+        activated_at = _seconds(first.group("value"), first.group("unit"))
+        consumed = first.end()
+        # systemd may render an activation timestamp as "1min 20.123s".
+        if first.group("unit") == "min":
+            second = DURATION.match(timing_text, consumed)
+            if second is not None and second.group("unit") in {"s", "ms"}:
+                if timing_text[consumed:second.start()].isspace():
+                    activated_at += _seconds(second.group("value"), second.group("unit"))
+                    consumed = second.end()
+        remaining = timing_text[consumed:]
+        plus = re.search(r"\\+", remaining)
+        activation_duration = None
+        if plus is not None:
+            duration_match = DURATION.search(remaining, plus.end())
+            if duration_match is not None and not remaining[plus.end():duration_match.start()].strip():
+                activation_duration = _seconds(
+                    duration_match.group("value"), duration_match.group("unit")
+                )
+        return activated_at, activation_duration
+    except ValueError:
+        return None, None
+
+
 def parse_critical_chain(output: str) -> list[dict[str, object]]:
+    """Parse the ordered systemd dependency chain without inventing missing timings."""
     result: list[dict[str, object]] = []
     unit_re = re.compile(r"(?P<unit>[\w@.\\:-]+\.(?:target|service|socket|mount|path|timer))")
     for line in output.splitlines():
         match = unit_re.search(line)
         if not match:
             continue
-        rest = line[match.end():]
-        durations = list(DURATION.finditer(rest))
+        activated_at, activation_duration = _critical_chain_timing(line[match.end():])
         prefix = line[:match.start()]
-        try:
-            activated_at = _seconds(durations[0].group("value"), durations[0].group("unit")) if durations else None
-            activation_duration = _seconds(durations[1].group("value"), durations[1].group("unit")) if len(durations) > 1 else None
-        except ValueError:
-            activated_at, activation_duration = None, None
         result.append({
             "unit": match.group("unit"),
             "depth": prefix.count("│") + prefix.count("|") + prefix.count("└") + prefix.count("├"),
