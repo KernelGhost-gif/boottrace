@@ -150,7 +150,7 @@ code,pre{{overflow-wrap:anywhere}}pre{{white-space:pre-wrap}}td:nth-child(4){{ma
 <li>Missing sources are unavailable, not assumed to have completed successfully.</li></ul></section>
 <section><h2>Boot fingerprint</h2><p><code>{fingerprint_data['digest']}</code></p></section>
 {compare_html}
-</body></html>'''
+</body></html>"""
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(doc, encoding="utf-8")
     _restrict_file(output)
@@ -208,7 +208,7 @@ def write_history_html_report(
         rows.append('<tr><td colspan="7">No analyzable repeated-boot metrics are available.</td></tr>')
     summary = payload["summary"]
     body = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
-    document = f'''<!doctype html>
+    document = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Boottrace · Multi-boot history</title>
