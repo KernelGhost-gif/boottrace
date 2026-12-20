@@ -10,6 +10,7 @@
 - A unified event timeline using monotonic timestamps when available, retaining untimed observations rather than assigning fabricated positions.
 - `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
 - Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
+- Evidence-ranked boot diagnosis with source-linked findings, actionable collection checks and explicit confidence levels.
 - Stable SHA-256 fingerprints for kernel/build configuration, command line, init system, firmware metadata, drivers, service inventory and reported timings.
 - Private local JSON snapshots and standalone HTML/SVG plus JSON reports.
 - No third-party runtime dependencies; Python 3.11 or newer.
@@ -56,6 +57,7 @@ The regression detector defaults to a stage-delay threshold of at least **1 seco
 | `boottrace timeline [snapshot]` | Display normalized events and timestamp anomalies |
 | `boottrace compare <boot-a> <boot-b>` | Compare two snapshots |
 | `boottrace fingerprint [snapshot]` | Generate a deterministic SHA-256 fingerprint |
+| `boottrace diagnose [snapshot]` | Rank observed failures, timing signals and collector gaps |
 | `boottrace regressions [baseline candidate]` | Compare the latest two snapshots or the selected pair |
 | `boottrace report [snapshot]` | Write a self-contained HTML/SVG report |
 
@@ -102,7 +104,7 @@ python -m pytest
 python -m boottrace --help
 ```
 
-Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, comparison thresholds and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
+Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, comparison thresholds, evidence-ranked diagnosis and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
 
 ## Limitations
 
@@ -117,3 +119,16 @@ Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing 
 ## Runtime validation notes
 
 The implementation was exercised in the available Linux container (x86_64, kernel `6.18.64`, PID 1 `supervisord`). `/proc` metadata and the loaded-module/sysfs inventory were readable. `dmesg` was correctly marked unavailable because the kernel returned `Operation not permitted`; the journal interface returned no entries; PID 1 was correctly identified as non-systemd even though systemd client utilities were present; EFI and TPM interfaces were absent. This environment is not bare-metal firmware validation, so no UEFI timing or TPM event-log availability is claimed. The CI matrix additionally runs the synthetic test suite on Ubuntu and Debian Bookworm.
+
+
+## Evidence-based diagnosis
+
+Run `boottrace diagnose` to turn a saved snapshot into a ranked list of observed failures, timing signals and collector gaps:
+
+```sh
+boottrace diagnose
+boottrace diagnose <boot-id> --json
+boottrace diagnose --slow-unit-seconds 8
+```
+
+Confirmed service-manager failures are reported separately from advisory per-unit startup durations. Kernel and journal warnings retain their source/stage evidence. Missing data sources include a targeted permission or availability check; sources intentionally skipped for a historical journal boot are not reported as collection failures. Slow-unit findings are informational only: `systemd-analyze blame` durations are not additive and do not establish critical-path causality. Verify the cited evidence before changing system state.

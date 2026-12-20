@@ -31,7 +31,7 @@ jobs:
       - name: Build wheel
         run: python -m pip wheel --no-deps . --wheel-dir /tmp/boottrace-wheel
       - name: CLI smoke test
-        run: python -m boottrace --help && python -m boottrace --version
+        run: python -m boottrace --help && python -m boottrace diagnose --help && python -m boottrace --version
 
   debian:
     name: Debian Bookworm · Python 3.11
@@ -50,5 +50,6 @@ jobs:
             /tmp/boottrace-venv/bin/python -m pytest -q
             /tmp/boottrace-venv/bin/python -m pip wheel --no-deps . --wheel-dir /tmp/boottrace-wheel
             /tmp/boottrace-venv/bin/python -m boottrace --help
+            /tmp/boottrace-venv/bin/python -m boottrace diagnose --help
             /tmp/boottrace-venv/bin/python -m boottrace --version
           '

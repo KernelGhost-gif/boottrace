@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from boottrace.analysis import compare, fingerprint, timeline
+from boottrace.analysis import compare, diagnose, fingerprint, timeline
 from boottrace.model import BootRecord
 
 MAX_SVG_EVENTS = 2000
@@ -16,6 +16,7 @@ MAX_SVG_EVENTS = 2000
 def write_json_report(record: BootRecord, output: Path, baseline: BootRecord | None = None) -> Path:
     payload: dict[str, Any] = {
         "boot": record.to_dict(), "timeline": timeline(record), "fingerprint": fingerprint(record),
+        "diagnostics": diagnose(record),
     }
     if baseline is not None:
         payload["comparison"] = compare(baseline, record)
@@ -101,6 +102,15 @@ def write_html_report(record: BootRecord, output: Path, baseline: BootRecord | N
             f"<pre>{html.escape(json.dumps(comparison['regressions'], indent=2, allow_nan=False))}</pre>"
         )
     fingerprint_data = fingerprint(record)
+    diagnostic_data = diagnose(record)
+    diagnostic_rows = "".join(
+        f"<li><strong>[{html.escape(item['severity'].upper())} · {html.escape(item['confidence'])}] "
+        f"{html.escape(item['kind'])} — {html.escape(item['subject'])}</strong>: "
+        f"{html.escape(item['message'])}<br><span class=\"muted\">Recommendation: "
+        f"{html.escape(item['recommendation'])}</span></li>"
+        for item in diagnostic_data["findings"]
+    ) or "<li>No actionable findings from the available evidence.</li>"
+    diagnostic_summary = diagnostic_data["summary"]
     coverage = record.completeness.get("stage_assessment", {})
     doc = f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -120,8 +130,10 @@ code,pre{{overflow-wrap:anywhere}}pre{{white-space:pre-wrap}}td:nth-child(4){{ma
 <section><h2>Observations without timestamps</h2><p class="muted">These entries are deliberately kept outside the time axis.</p>
 <table><thead><tr><th>Event</th><th>Stage</th><th>Source</th><th>Message</th></tr></thead><tbody>{untimed_rows}</tbody></table></section>
 <section><h2>Reported stage durations</h2><table><thead><tr><th>Stage</th><th>Duration</th></tr></thead><tbody>{stage_rows}</tbody></table></section>
-<section><h2>Failed services</h2><ul>{failure_html}</ul><h2>Critical dependency chain</h2><ol>{chain_html}</ol>
-<h2>Diagnostics</h2><ul>{warning_html}</ul></section>
+<section><h2>Evidence-based diagnosis</h2><p>{diagnostic_summary['count']} finding(s): {diagnostic_summary['errors']} errors, {diagnostic_summary['warnings']} warnings, {diagnostic_summary['info']} informational.</p><ul>{diagnostic_rows}</ul>
+<p class="muted">{html.escape(diagnostic_data['interpretation'])}</p>
+<h2>Failed services</h2><ul>{failure_html}</ul><h2>Critical dependency chain</h2><ol>{chain_html}</ol>
+<h2>Collector warnings</h2><ul>{warning_html}</ul></section>
 <section><h2>Stage evidence coverage</h2><pre>{html.escape(json.dumps(coverage, indent=2, sort_keys=True))}</pre>
 <h2>Collector status</h2><pre>{html.escape(json.dumps(record.sources, indent=2, sort_keys=True))}</pre>
 <h2>Measurement caveats</h2><ul><li>Firmware and bootloader timings are shown only when explicitly supplied by a collector.</li>

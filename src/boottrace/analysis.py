@@ -311,3 +311,206 @@ def _initialization_failures(record: BootRecord) -> dict[str, int]:
         if any(token in message for token in ("failed", "failure", "error", "timed out", "timeout")):
             counts[message[:180]] = counts.get(message[:180], 0) + 1
     return counts
+
+
+
+def diagnose(record: BootRecord, *, slow_unit_seconds: float = 5.0) -> dict[str, Any]:
+    """Produce evidence-ranked diagnostic findings without asserting unsupported causation."""
+    if not _finite_number(slow_unit_seconds) or slow_unit_seconds < 0:
+        raise ValueError("slow-unit threshold must be finite and non-negative")
+
+    findings: list[dict[str, Any]] = []
+    service_inventory_available = (
+        _source_details(record, "service_inventory").get("status") == "collected"
+        or _source_details(record, "systemd_units").get("status") == "collected"
+    )
+
+    for name, details in sorted(record.services.items()):
+        state = details.get("active")
+        failed = bool(details.get("failed")) or state == "failed"
+        if failed:
+            known_state = service_inventory_available or state == "failed"
+            findings.append({
+                "kind": "service_failure",
+                "severity": "error",
+                "confidence": "high" if known_state else "medium",
+                "subject": name,
+                "message": f"Service {name} is reported failed.",
+                "evidence": {
+                    "active": state,
+                    "sub": details.get("sub"),
+                    "manager": details.get("manager"),
+                    "status_source": details.get("status_source"),
+                },
+                "recommendation": (
+                    f"Inspect the {name} service journal and its dependency chain before restarting it."
+                ),
+            })
+
+    failed_service_names = {
+        name for name, details in record.services.items()
+        if details.get("failed") or details.get("active") == "failed"
+    }
+    diagnostic_events = [
+        event for event in record.events
+        if not (event.name == "service_failure" and event.unit in failed_service_names)
+        and event.severity in {"error", "warning"}
+        and event.stage in {"kernel", "drivers", "initramfs", "rootfs", "userspace", "services"}
+    ]
+    for event in diagnostic_events:
+        severity = "error" if event.severity == "error" else "warning"
+        source = event.source
+        message = " ".join(event.message.split())
+        findings.append({
+            "kind": "boot_log_error" if severity == "error" else "boot_log_warning",
+            "severity": severity,
+            "confidence": (
+                "high" if event.timestamp is not None and event.confidence == "measured"
+                and event.metadata.get("stage_confidence") != "inferred" else "medium"
+            ),
+            "subject": event.unit or event.stage,
+            "message": message[:500] or f"{severity.title()} reported during {event.stage}.",
+            "evidence": {
+                "source": source,
+                "stage": event.stage,
+                "timestamp_seconds": event.timestamp,
+                "unit": event.unit,
+            },
+            "recommendation": (
+                "Review the surrounding kernel or journal messages and identify the affected device or subsystem."
+                if event.stage in {"kernel", "drivers", "initramfs", "rootfs"}
+                else "Inspect the affected service logs and its declared dependencies."
+            ),
+        })
+
+    for name, details in sorted(record.services.items()):
+        duration = details.get("duration_seconds")
+        if not _valid_duration(duration) or duration < slow_unit_seconds:
+            continue
+        findings.append({
+            "kind": "slow_service_start",
+            "severity": "info",
+            "confidence": "medium",
+            "subject": name,
+            "message": (
+                f"Systemd startup accounting reports {duration:.3f}s for {name}; "
+                "this is a duration observation, not proof that the unit delayed the critical path."
+            ),
+            "evidence": {
+                "duration_seconds": duration,
+                "source": details.get("source", "service manager"),
+                "threshold_seconds": slow_unit_seconds,
+            },
+            "recommendation": (
+                "Inspect the unit's critical-chain position and dependencies before optimizing it; "
+                "blame durations are not additive."
+            ),
+        })
+
+    anomaly_data = timeline(record)
+    for anomaly in anomaly_data["anomalies"]:
+        findings.append({
+            "kind": "timeline_anomaly",
+            "severity": "warning",
+            "confidence": "medium",
+            "subject": "timestamps",
+            "message": anomaly,
+            "evidence": {"source": "timeline validation"},
+            "recommendation": (
+                "Check source timestamp quality and boot selection. Do not compare monotonic clocks "
+                "from different boots."
+            ),
+        })
+
+    skipped_statuses = {"skipped_historical_boot", "not_running", "not_present"}
+    for source, raw_details in sorted(record.sources.items()):
+        details = raw_details if isinstance(raw_details, dict) else {}
+        status = details.get("status", "unknown")
+        if status in {"unavailable", "partial", "tools_missing", "inventory_only"}:
+            severity = "warning" if status in {"partial", "inventory_only"} else "info"
+            findings.append({
+                "kind": "collector_gap",
+                "severity": severity,
+                "confidence": "high",
+                "subject": source,
+                "message": f"Collector {source} status is {status}.",
+                "evidence": {
+                    "status": status,
+                    "reason": details.get("reason"),
+                    "manager": details.get("manager"),
+                },
+                "recommendation": _collector_recommendation(source, details),
+            })
+        elif status in skipped_statuses:
+            # Historical selection and non-applicable init managers are deliberate omissions.
+            continue
+
+    if not record.stage_durations:
+        skipped_historical = bool(
+            isinstance(record.platform.get("collection_context"), dict)
+            and record.platform["collection_context"].get("historical_journal_selection")
+        )
+        findings.append({
+            "kind": "boot_timing_unavailable",
+            "severity": "info",
+            "confidence": "high",
+            "subject": "stage timings",
+            "message": (
+                "Live stage timing was intentionally skipped for a historical journal boot."
+                if skipped_historical else
+                "No explicit stage-duration measurements were collected."
+            ),
+            "evidence": {"available_stage_durations": []},
+            "recommendation": (
+                "Collect the boot while it is running to capture live timing data."
+                if skipped_historical else
+                "Check whether systemd-analyze is installed and whether the host uses systemd."
+            ),
+        })
+
+    severity_order = {"error": 0, "warning": 1, "info": 2}
+    findings.sort(key=lambda item: (
+        severity_order.get(item["severity"], 3),
+        item["kind"], item["subject"], item["message"],
+    ))
+    return {
+        "boot": {
+            "boot_id": record.boot_id,
+            "hostname": record.hostname,
+            "captured_at": record.captured_at,
+        },
+        "thresholds": {"slow_unit_seconds": slow_unit_seconds},
+        "findings": findings,
+        "summary": {
+            "count": len(findings),
+            "errors": sum(item["severity"] == "error" for item in findings),
+            "warnings": sum(item["severity"] == "warning" for item in findings),
+            "info": sum(item["severity"] == "info" for item in findings),
+        },
+        "interpretation": (
+            "Findings describe observed failures, timing signals and collection limitations. "
+            "They are not causal proof; verify the cited evidence before changing system state."
+        ),
+    }
+
+
+def _source_details(record: BootRecord, source: str) -> dict[str, Any]:
+    details = record.sources.get(source, {})
+    return details if isinstance(details, dict) else {}
+
+
+def _collector_recommendation(source: str, details: dict[str, Any]) -> str:
+    reason = str(details.get("reason") or "").lower()
+    if source == "dmesg":
+        return "Check kernel.dmesg_restrict and the caller's read permissions; collect only with appropriate authorization."
+    if source == "journal":
+        return "Check journal persistence and whether the current user has access to the system journal."
+    if source.startswith("systemd") or source in {"systemd_units", "systemd_unit_files"}:
+        return "Verify that PID 1 is systemd and that the corresponding systemd tools are installed."
+    if source == "firmware_metadata":
+        return "Check whether efivarfs and the TPM securityfs event-log files are exposed and readable."
+    if "permission" in reason or "denied" in reason:
+        return "Check source permissions and access controls; avoid granting broad persistent privileges."
+    if source in {"service_inventory", "non_systemd_services"}:
+        return "Verify the init manager's native read-only status utility and service directory permissions."
+    return "Check the collector's recorded reason and the availability/permissions of its source."

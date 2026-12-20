@@ -50,9 +50,11 @@ def test_html_and_json_reports(tmp_path: Path):
     assert "<svg" in html_text
     assert "hello &lt;world&gt;" in html_text
     assert "Observations without timestamps" in html_text
+    assert "Evidence-based diagnosis" in html_text
     assert "unit failed" in html_text
     assert "no timestamp" not in html_text
     assert html_file.stat().st_mode & 0o077 == 0
     payload = json.loads(json_file.read_text())
     assert payload["fingerprint"]["algorithm"] == "sha256"
+    assert payload["diagnostics"]["boot"]["boot_id"] == "report-1"
     assert payload["timeline"]["events"][0]["name"] == "kernel_message"

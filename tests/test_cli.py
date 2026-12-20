@@ -32,3 +32,30 @@ def test_cli_compare_returns_nonzero_for_new_service_failure(tmp_path: Path, cap
     store_record(new, tmp_path)
     assert main(["compare", "old", "new", "--store-dir", str(tmp_path), "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["summary"]["errors"] == 1
+
+
+
+def test_cli_diagnose_supports_text_and_json(tmp_path: Path, capsys):
+    record = BootRecord.empty("diagnose-cli", "host")
+    record.services = {
+        "broken.service": {"active": "failed", "failed": True, "manager": "openrc"},
+    }
+    record.sources["service_inventory"] = {"status": "collected", "manager": "openrc"}
+    store_record(record, tmp_path)
+
+    assert main(["diagnose", "latest", "--store-dir", str(tmp_path)]) == 1
+    output = capsys.readouterr().out
+    assert "service_failure" in output
+    assert "Recommendation:" in output
+
+    assert main(["diagnose", "latest", "--store-dir", str(tmp_path), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["errors"] == 1
+    assert payload["findings"][0]["kind"] == "service_failure"
+
+
+def test_cli_diagnose_rejects_bad_threshold(tmp_path: Path, capsys):
+    record = BootRecord.empty("diagnose-threshold", "host")
+    store_record(record, tmp_path)
+    assert main(["diagnose", "latest", "--store-dir", str(tmp_path), "--slow-unit-seconds", "-1"]) == 2
+    assert "slow-unit threshold" in capsys.readouterr().err

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from boottrace import __version__
-from boottrace.analysis import compare, fingerprint, timeline
+from boottrace.analysis import compare, diagnose, fingerprint, timeline
 from boottrace.collectors import collect_all
 from boottrace.report import write_html_report, write_json_report
 from boottrace.storage import DEFAULT_STORE, list_snapshots, load_record, store_record
@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("snapshot", nargs="?", default="latest", help="boot ID, JSON path, or latest")
         command.add_argument("--store-dir", type=Path, default=DEFAULT_STORE)
         command.add_argument("--json", action="store_true")
+
+    diagnostic = sub.add_parser("diagnose", help="Rank evidence-backed boot problems and collection gaps")
+    diagnostic.add_argument("snapshot", nargs="?", default="latest", help="boot ID, JSON path, or latest")
+    diagnostic.add_argument("--store-dir", type=Path, default=DEFAULT_STORE)
+    diagnostic.add_argument("--slow-unit-seconds", type=float, default=5.0, metavar="SECONDS")
+    diagnostic.add_argument("--json", action="store_true")
 
     compare_parser = sub.add_parser("compare", help="Compare two boot snapshots")
     compare_parser.add_argument("boot_a")
@@ -116,6 +122,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Drivers: {len(data['drivers'])} · Services: {len(data['services'])}")
             return 0
 
+        if args.command == "diagnose":
+            record = load_record(args.snapshot, args.store_dir)
+            data = diagnose(record, slow_unit_seconds=args.slow_unit_seconds)
+            if args.json:
+                _emit(data)
+            else:
+                _print_diagnosis(data)
+            return 1 if data["summary"]["errors"] else 0
+
         if args.command in {"compare", "regressions"}:
             if args.command == "compare":
                 old = load_record(args.boot_a, args.store_dir)
@@ -194,3 +209,24 @@ def _print_regressions(data: dict[str, Any]) -> None:
         print(f"[{item['severity'].upper()}] {item['kind']}: {item['message']}")
     if not data["regressions"]:
         print("No regressions detected at the configured thresholds.")
+
+
+
+def _print_diagnosis(data: dict[str, Any]) -> None:
+    boot = data["boot"]
+    summary = data["summary"]
+    print(f"Diagnosis for boot {boot['boot_id']} on {boot['hostname']}")
+    print(
+        f"Findings: {summary['count']} ({summary['errors']} errors, "
+        f"{summary['warnings']} warnings, {summary['info']} informational)"
+    )
+    if not data["findings"]:
+        print("No actionable findings from the available evidence.")
+        return
+    for finding in data["findings"]:
+        print(
+            f"[{finding['severity'].upper()} · {finding['confidence']}] "
+            f"{finding['kind']} · {finding['subject']}: {finding['message']}"
+        )
+        print(f"  Recommendation: {finding['recommendation']}")
+    print(data["interpretation"])
