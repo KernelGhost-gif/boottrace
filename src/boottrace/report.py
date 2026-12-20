@@ -150,7 +150,7 @@ code,pre{{overflow-wrap:anywhere}}pre{{white-space:pre-wrap}}td:nth-child(4){{ma
 <li>Missing sources are unavailable, not assumed to have completed successfully.</li></ul></section>
 <section><h2>Boot fingerprint</h2><p><code>{fingerprint_data['digest']}</code></p></section>
 {compare_html}
-</body></html>"""
+</body></html>'''
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(doc, encoding="utf-8")
     _restrict_file(output)
