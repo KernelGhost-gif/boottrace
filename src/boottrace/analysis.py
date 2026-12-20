@@ -339,7 +339,7 @@ def _critical_chain_index(record: BootRecord) -> tuple[dict[str, dict[str, Any]]
             ),
             "dependency": dependency if isinstance(dependency, str) and dependency else None,
         })
-    return indexed, bool(raw_chain) or source_collected
+    return indexed, bool(indexed) or source_collected
 
 
 def diagnose(record: BootRecord, *, slow_unit_seconds: float = 5.0) -> dict[str, Any]:

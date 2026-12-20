@@ -213,7 +213,7 @@ def _critical_chain_timing(rest: str) -> tuple[float | None, float | None]:
                     activated_at += _seconds(second.group("value"), second.group("unit"))
                     consumed = second.end()
         remaining = timing_text[consumed:]
-        plus = re.search(r"\\+", remaining)
+        plus = re.search(r"\+", remaining)
         activation_duration = None
         if plus is not None:
             duration_match = DURATION.search(remaining, plus.end())

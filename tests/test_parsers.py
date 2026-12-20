@@ -93,10 +93,10 @@ def test_systemd_duration_overflow_is_ignored():
 
 def test_critical_chain_parses_compound_minute_activation_timestamp():
     data = parse_critical_chain(
-        "graphical.target @1min 20.123s\\n"
-        "└─network.service @1min 18.500s + 2.000s\\n"
+        "graphical.target @1min 20.123s\n"
+        "└─network.service @1min 18.500s + 2.000s\n"
     )
-    assert data[0]["activated_at_seconds"] == 80.123
+    assert abs(data[0]["activated_at_seconds"] - 80.123) < 1e-9
     assert data[0]["activation_duration_seconds"] is None
-    assert data[1]["activated_at_seconds"] == 78.5
+    assert abs(data[1]["activated_at_seconds"] - 78.5) < 1e-9
     assert data[1]["activation_duration_seconds"] == 2.0
