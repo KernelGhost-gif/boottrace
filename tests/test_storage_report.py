@@ -69,3 +69,24 @@ def test_html_and_json_reports(tmp_path: Path):
         for item in payload["diagnostics"]["findings"]
     )
     assert payload["timeline"]["events"][0]["name"] == "kernel_message"
+
+
+
+def test_html_report_renders_cross_boot_critical_chain_comparison(tmp_path: Path):
+    baseline = BootRecord.empty("baseline", "machine")
+    candidate = BootRecord.empty("candidate", "machine")
+    baseline.critical_chain = [
+        {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": "network.service"},
+        {"unit": "network.service", "activation_duration_seconds": 2.0, "dependency": None},
+    ]
+    candidate.critical_chain = [
+        {"unit": "default.target", "activated_at_seconds": 25.0, "dependency": "network.service"},
+        {"unit": "network.service", "activation_duration_seconds": 5.0, "dependency": None},
+    ]
+    baseline.sources["systemd_critical_chain"] = {"status": "collected"}
+    candidate.sources["systemd_critical_chain"] = {"status": "collected"}
+    output = write_html_report(candidate, tmp_path / "comparison.html", baseline)
+    rendered = output.read_text()
+    assert "Critical-chain comparison" in rendered
+    assert "critical_chain_target_delay" in rendered
+    assert "critical_chain_unit_delay" in rendered

@@ -233,3 +233,169 @@ def test_historical_timeline_skips_current_uptime_check_even_without_journal_boo
     record.events = [BootEvent("old-event", 500.0, "userspace", "journal")]
     result = timeline(record)
     assert not any("exceeds captured uptime" in item for item in result["anomalies"])
+
+
+
+def _chain_record(boot_id, rows):
+    item = record(boot_id)
+    item.critical_chain = rows
+    item.sources["systemd_critical_chain"] = {"status": "collected"}
+    return item
+
+
+def test_compare_critical_chains_reports_added_and_removed_units():
+    old = _chain_record("old", [
+        {"unit": "default.target", "dependency": "network.service"},
+        {"unit": "network.service", "dependency": None},
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "dependency": "storage.service"},
+        {"unit": "storage.service", "dependency": None},
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["status"] == "comparable"
+    assert result["units"]["added"] == ["storage.service"]
+    assert result["units"]["removed"] == ["network.service"]
+
+
+def test_compare_critical_chains_detects_target_and_order_changes():
+    old = _chain_record("old", [
+        {"unit": "multi-user.target", "dependency": "a.service"},
+        {"unit": "a.service", "dependency": "b.service"},
+        {"unit": "b.service", "dependency": None},
+    ])
+    new = _chain_record("new", [
+        {"unit": "graphical.target", "dependency": "b.service"},
+        {"unit": "b.service", "dependency": "a.service"},
+        {"unit": "a.service", "dependency": None},
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["target"]["changed"] is True
+    assert result["order"]["changed"] is True
+    assert "critical_chain_target_changed" in {f["kind"] for f in result["findings"]}
+
+
+def test_compare_critical_chains_detects_dependency_edge_changes():
+    old = _chain_record("old", [
+        {"unit": "default.target", "dependency": "network.service"},
+        {"unit": "network.service", "dependency": None},
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "dependency": "disk.service"},
+        {"unit": "disk.service", "dependency": None},
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["dependency_edges"]["added"] == [
+        {"unit": "default.target", "dependency": "disk.service"}
+    ]
+    assert result["dependency_edges"]["removed"] == [
+        {"unit": "default.target", "dependency": "network.service"}
+    ]
+
+
+def test_compare_critical_chains_detects_target_activation_regression():
+    old = _chain_record("old", [
+        {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": None}
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "activated_at_seconds": 24.0, "dependency": None}
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["timing"]["target_activation"]["delta_seconds"] == 4.0
+    assert result["timing"]["target_activation"]["regressed"] is True
+    assert any(f["kind"] == "critical_chain_target_delay" for f in result["findings"])
+
+
+def test_compare_critical_chains_detects_unit_activation_duration_regression():
+    old = _chain_record("old", [
+        {"unit": "default.target", "dependency": "slow.service"},
+        {"unit": "slow.service", "activation_duration_seconds": 2.0, "dependency": None},
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "dependency": "slow.service"},
+        {"unit": "slow.service", "activation_duration_seconds": 5.0, "dependency": None},
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    delta = next(x for x in result["timing"]["activation_duration_deltas"] if x["unit"] == "slow.service")
+    assert delta["delta_seconds"] == 3.0
+    assert delta["regressed"] is True
+    assert any(f["kind"] == "critical_chain_unit_delay" for f in result["findings"])
+
+
+def test_compare_critical_chains_reports_per_unit_activation_time_shift():
+    old = _chain_record("old", [
+        {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": "worker.service"},
+        {"unit": "worker.service", "activated_at_seconds": 12.0, "dependency": None},
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "activated_at_seconds": 24.0, "dependency": "worker.service"},
+        {"unit": "worker.service", "activated_at_seconds": 16.0, "dependency": None},
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    shift = next(x for x in result["timing"]["activation_time_deltas"] if x["unit"] == "worker.service")
+    assert shift["delta_seconds"] == 4.0
+    assert any(f["kind"] == "critical_chain_activation_shift" for f in result["findings"])
+
+
+def test_compare_critical_chains_requires_two_usable_snapshots():
+    old = _chain_record("old", [
+        {"unit": "default.target", "activated_at_seconds": 20.0}
+    ])
+    new = record("new")
+    new.sources["systemd_critical_chain"] = {"status": "unavailable"}
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["status"] == "insufficient_data"
+    assert result["findings"] == []
+    assert result["availability"]["candidate"]["reason"] == "unavailable"
+
+
+def test_compare_critical_chains_skips_historical_journal_snapshots():
+    old = _chain_record("old", [{"unit": "default.target"}])
+    old.platform["collection_context"] = {"historical_journal_selection": True}
+    new = _chain_record("new", [{"unit": "default.target"}])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["status"] == "insufficient_data"
+    assert result["availability"]["baseline"]["reason"] == "historical_boot_selection"
+
+
+def test_compare_critical_chains_ignores_invalid_rows_and_nonfinite_timings():
+    old = _chain_record("old", [
+        None,
+        {"unit": "default.target", "activated_at_seconds": float("inf")},
+        {"unit": "default.target", "activated_at_seconds": 18.0},
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "activated_at_seconds": 18.0}
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["status"] == "comparable"
+    assert result["availability"]["baseline"]["invalid_rows"] == 2
+    assert result["timing"]["target_activation"] is None
+    assert result["timing"]["missing_activation_time"] == ["default.target"]
+
+
+def test_compare_critical_chains_respects_absolute_and_relative_thresholds():
+    old = _chain_record("old", [
+        {"unit": "default.target", "activated_at_seconds": 20.0}
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "activated_at_seconds": 21.0}
+    ])
+    strict = compare(old, new, absolute_threshold=2.0)["critical_chain_comparison"]
+    assert strict["timing"]["target_activation"]["regressed"] is False
+    tiny_relative = compare(old, new, absolute_threshold=0.5, relative_threshold=0.10)["critical_chain_comparison"]
+    assert tiny_relative["timing"]["target_activation"]["regressed"] is False
+
+
+def test_compare_critical_chains_records_missing_timing_coverage():
+    old = _chain_record("old", [
+        {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": "worker.service"},
+        {"unit": "worker.service", "dependency": None},
+    ])
+    new = _chain_record("new", [
+        {"unit": "default.target", "activated_at_seconds": 21.0, "dependency": "worker.service"},
+        {"unit": "worker.service", "dependency": None},
+    ])
+    result = compare(old, new)["critical_chain_comparison"]
+    assert result["timing"]["missing_activation_time"] == ["worker.service"]
+    assert result["timing"]["missing_activation_duration"] == ["default.target", "worker.service"]

@@ -105,6 +105,259 @@ def fingerprint(record: BootRecord) -> dict[str, Any]:
     return {"algorithm": "sha256", "digest": hashlib.sha256(canonical.encode()).hexdigest(), **body}
 
 
+def _critical_chain_snapshot(record: BootRecord) -> dict[str, Any]:
+    """Return normalized chain evidence and an explicit availability explanation."""
+    if _selected_historical(record):
+        return {"available": False, "reason": "historical_boot_selection", "entries": [], "invalid_rows": 0}
+    raw_source = record.sources.get("systemd_critical_chain", {})
+    source = raw_source if isinstance(raw_source, dict) else {}
+    status = source.get("status")
+    if status in {"skipped_historical_boot", "not_running", "not_present", "unavailable", "tools_missing"}:
+        return {"available": False, "reason": str(status), "entries": [], "invalid_rows": 0}
+
+    entries: list[dict[str, Any]] = []
+    invalid_rows = 0
+    raw_chain = record.critical_chain if isinstance(record.critical_chain, list) else []
+    for raw in raw_chain:
+        if not isinstance(raw, dict):
+            invalid_rows += 1
+            continue
+        unit = raw.get("unit")
+        if not isinstance(unit, str) or not unit.strip() or unit in {item["unit"] for item in entries}:
+            invalid_rows += 1
+            continue
+        dependency = raw.get("dependency")
+        entries.append({
+            "unit": unit,
+            "dependency": dependency if isinstance(dependency, str) and dependency else None,
+            "activated_at_seconds": (
+                float(raw["activated_at_seconds"])
+                if _valid_duration(raw.get("activated_at_seconds")) else None
+            ),
+            "activation_duration_seconds": (
+                float(raw["activation_duration_seconds"])
+                if _valid_duration(raw.get("activation_duration_seconds")) else None
+            ),
+        })
+    available = bool(entries) and status not in {"skipped_historical_boot", "not_running", "not_present"}
+    return {
+        "available": available,
+        "reason": None if available else (str(status or "no_valid_chain_rows")),
+        "entries": entries,
+        "invalid_rows": invalid_rows,
+    }
+
+
+def _delay_threshold_met(
+    before: float, after: float, absolute_threshold: float, relative_threshold: float,
+) -> bool:
+    delta = after - before
+    relative = delta / before if before > 0 else None
+    return (
+        delta > 0 and delta >= absolute_threshold
+        and (before == 0 or (relative is not None and relative >= relative_threshold))
+    )
+
+
+def compare_critical_chains(
+    old: BootRecord, new: BootRecord, *, absolute_threshold: float = 1.0,
+    relative_threshold: float = 0.15,
+) -> dict[str, Any]:
+    """Compare systemd's observed dependency chains across two independently captured boots."""
+    before = _critical_chain_snapshot(old)
+    after = _critical_chain_snapshot(new)
+    base_entries = before["entries"]
+    new_entries = after["entries"]
+    base_units = [item["unit"] for item in base_entries]
+    new_units = [item["unit"] for item in new_entries]
+    base_set, new_set = set(base_units), set(new_units)
+    added_units = sorted(new_set - base_set)
+    removed_units = sorted(base_set - new_set)
+    common_units = sorted(base_set & new_set)
+    base_by_unit = {item["unit"]: item for item in base_entries}
+    new_by_unit = {item["unit"]: item for item in new_entries}
+
+    def edges(entries: list[dict[str, Any]]) -> set[tuple[str, str]]:
+        return {
+            (item["unit"], item["dependency"])
+            for item in entries
+            if item.get("dependency")
+        }
+
+    base_edges, new_edges = edges(base_entries), edges(new_entries)
+    added_edges = sorted(
+        [{"unit": unit, "dependency": dep} for unit, dep in new_edges - base_edges],
+        key=lambda item: (item["unit"], item["dependency"]),
+    )
+    removed_edges = sorted(
+        [{"unit": unit, "dependency": dep} for unit, dep in base_edges - new_edges],
+        key=lambda item: (item["unit"], item["dependency"]),
+    )
+    base_target = base_units[0] if base_units else None
+    new_target = new_units[0] if new_units else None
+    result: dict[str, Any] = {
+        "status": "comparable" if before["available"] and after["available"] else "insufficient_data",
+        "availability": {
+            "baseline": {"available": before["available"], "reason": before["reason"],
+                         "unit_count": len(base_entries), "invalid_rows": before["invalid_rows"]},
+            "candidate": {"available": after["available"], "reason": after["reason"],
+                          "unit_count": len(new_entries), "invalid_rows": after["invalid_rows"]},
+        },
+        "target": {"baseline": base_target, "candidate": new_target,
+                   "changed": bool(base_target and new_target and base_target != new_target)},
+        "units": {"added": added_units, "removed": removed_units, "common": common_units},
+        "dependency_edges": {"added": added_edges, "removed": removed_edges},
+        "order": {
+            "baseline": base_units,
+            "candidate": new_units,
+            "changed": bool(base_units and new_units and base_units != new_units),
+        },
+        "timing": {
+            "target_activation": None,
+            "activation_time_deltas": [],
+            "activation_duration_deltas": [],
+            "missing_activation_time": [],
+            "missing_activation_duration": [],
+        },
+        "findings": [],
+        "interpretation": (
+            "Critical-chain differences describe systemd's selected dependency-chain evidence. "
+            "They do not reconstruct the full parallel job graph or prove causation."
+        ),
+    }
+    if result["status"] != "comparable":
+        result["summary"] = {
+            "added_units": 0, "removed_units": 0, "added_dependency_edges": 0,
+            "removed_dependency_edges": 0, "activation_time_regressions": 0,
+            "activation_duration_regressions": 0,
+        }
+        return result
+
+    findings: list[dict[str, Any]] = []
+    for unit in added_units:
+        findings.append({
+            "kind": "critical_chain_unit_added", "severity": "info", "subject": unit,
+            "message": f"Unit {unit} appears in the candidate critical chain but not the baseline chain.",
+        })
+    for unit in removed_units:
+        findings.append({
+            "kind": "critical_chain_unit_removed", "severity": "info", "subject": unit,
+            "message": f"Unit {unit} appears in the baseline critical chain but not the candidate chain.",
+        })
+    target_changed = result["target"]["changed"]
+    if target_changed:
+        findings.append({
+            "kind": "critical_chain_target_changed", "severity": "info",
+            "subject": str(new_target),
+            "before": base_target, "after": new_target,
+            "message": f"Observed critical-chain target changed from {base_target} to {new_target}; target timings are not directly comparable.",
+        })
+    elif result["order"]["changed"]:
+        findings.append({
+            "kind": "critical_chain_order_changed", "severity": "info",
+            "subject": str(new_target),
+            "before": base_units, "after": new_units,
+            "message": "The order of units in the observed critical chain changed between snapshots.",
+        })
+    for item in added_edges:
+        findings.append({
+            "kind": "critical_chain_dependency_added", "severity": "info",
+            "subject": item["unit"], "dependency": item["dependency"],
+            "message": f"Observed chain relationship {item['unit']} → {item['dependency']} is new.",
+        })
+    for item in removed_edges:
+        findings.append({
+            "kind": "critical_chain_dependency_removed", "severity": "info",
+            "subject": item["unit"], "dependency": item["dependency"],
+            "message": f"Observed chain relationship {item['unit']} → {item['dependency']} is no longer present.",
+        })
+
+    activation_time_regressions = 0
+    activation_duration_regressions = 0
+    target_delta = None
+    if not target_changed and base_target and new_target:
+        old_time = base_by_unit[base_target]["activated_at_seconds"]
+        new_time = new_by_unit[new_target]["activated_at_seconds"]
+        if old_time is not None and new_time is not None:
+            delta = new_time - old_time
+            relative = delta / old_time if old_time > 0 else None
+            target_delta = {
+                "before_seconds": old_time, "after_seconds": new_time, "delta_seconds": delta,
+                "relative_change": relative,
+                "regressed": _delay_threshold_met(old_time, new_time, absolute_threshold, relative_threshold),
+            }
+            if target_delta["regressed"]:
+                activation_time_regressions += 1
+                findings.append({
+                    "kind": "critical_chain_target_delay", "severity": "warning",
+                    "subject": str(new_target), "before": old_time, "after": new_time, "delta": delta,
+                    "message": (
+                        f"Target {new_target} activated {delta:.2f}s later ({old_time:.2f}s → "
+                        f"{new_time:.2f}s). This is a boot-relative target timing shift, not proof "
+                        "that any one dependency caused the delay."
+                    ),
+                })
+        else:
+            if new_target not in result["timing"]["missing_activation_time"]:
+                result["timing"]["missing_activation_time"].append(new_target)
+
+    for unit in common_units:
+        base = base_by_unit[unit]
+        candidate = new_by_unit[unit]
+        for key, output_key in (
+            ("activated_at_seconds", "activation_time_deltas"),
+            ("activation_duration_seconds", "activation_duration_deltas"),
+        ):
+            left, right = base[key], candidate[key]
+            if left is None or right is None:
+                missing_key = (
+                    "missing_activation_time" if key == "activated_at_seconds"
+                    else "missing_activation_duration"
+                )
+                if unit not in result["timing"][missing_key]:
+                    result["timing"][missing_key].append(unit)
+                continue
+            delta = right - left
+            relative = delta / left if left > 0 else None
+            regressed = _delay_threshold_met(left, right, absolute_threshold, relative_threshold)
+            entry = {
+                "unit": unit, "before_seconds": left, "after_seconds": right,
+                "delta_seconds": delta, "relative_change": relative, "regressed": regressed,
+            }
+            result["timing"][output_key].append(entry)
+            if key == "activated_at_seconds" and unit != base_target and regressed:
+                activation_time_regressions += 1
+                findings.append({
+                    "kind": "critical_chain_activation_shift", "severity": "warning",
+                    "subject": unit, "before": left, "after": right, "delta": delta,
+                    "message": (
+                        f"{unit} activated {delta:.2f}s later in the candidate boot. "
+                        "This is a chain-node timing shift and may reflect upstream waiting."
+                    ),
+                })
+            if key == "activation_duration_seconds" and regressed:
+                activation_duration_regressions += 1
+                findings.append({
+                    "kind": "critical_chain_unit_delay", "severity": "warning",
+                    "subject": unit, "before": left, "after": right, "delta": delta,
+                    "message": (
+                        f"Systemd reports {unit} activation taking {delta:.2f}s longer "
+                        f"({left:.2f}s → {right:.2f}s) on the observed critical chain."
+                    ),
+                })
+    result["timing"]["target_activation"] = target_delta
+    result["findings"] = findings
+    result["summary"] = {
+        "added_units": len(added_units),
+        "removed_units": len(removed_units),
+        "added_dependency_edges": len(added_edges),
+        "removed_dependency_edges": len(removed_edges),
+        "activation_time_regressions": activation_time_regressions,
+        "activation_duration_regressions": activation_duration_regressions,
+    }
+    return result
+
+
 def compare(
     old: BootRecord, new: BootRecord, *, absolute_threshold: float = 1.0,
     relative_threshold: float = 0.15,
@@ -236,6 +489,12 @@ def compare(
                 "subject": "initramfs", "message": warning,
             })
 
+    chain_comparison = compare_critical_chains(
+        old, new, absolute_threshold=absolute_threshold,
+        relative_threshold=relative_threshold,
+    )
+    regressions.extend(chain_comparison["findings"])
+
     old_counts = _initialization_failures(old)
     new_counts = _initialization_failures(new)
     for signature, count in sorted(new_counts.items()):
@@ -251,6 +510,7 @@ def compare(
         "candidate": {"boot_id": new.boot_id, "captured_at": new.captured_at, "hostname": new.hostname},
         "thresholds": {"absolute_seconds": absolute_threshold, "relative_fraction": relative_threshold},
         "stage_deltas": stage_deltas, "driver_changes": {"added": added, "removed": removed},
+        "critical_chain_comparison": chain_comparison,
         "scope": {
             "configuration_metadata_comparable": metadata_comparable,
             "note": (

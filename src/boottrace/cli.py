@@ -209,6 +209,38 @@ def _print_regressions(data: dict[str, Any]) -> None:
         print(f"[{item['severity'].upper()}] {item['kind']}: {item['message']}")
     if not data["regressions"]:
         print("No regressions detected at the configured thresholds.")
+    chain = data.get("critical_chain_comparison", {})
+    if chain:
+        print(f"Critical-chain comparison: {chain.get('status', 'unknown')}")
+        if chain.get("status") == "comparable":
+            summary = chain.get("summary", {})
+            target = chain.get("target", {})
+            print(
+                f"  Target: {target.get('baseline') or 'unknown'} → "
+                f"{target.get('candidate') or 'unknown'}"
+            )
+            print(
+                f"  Units added/removed: {summary.get('added_units', 0)}/"
+                f"{summary.get('removed_units', 0)} · dependency edges added/removed: "
+                f"{summary.get('added_dependency_edges', 0)}/"
+                f"{summary.get('removed_dependency_edges', 0)}"
+            )
+            target_timing = chain.get("timing", {}).get("target_activation")
+            if target_timing:
+                print(
+                    f"  Target activation: {target_timing['before_seconds']:.2f}s → "
+                    f"{target_timing['after_seconds']:.2f}s "
+                    f"({target_timing['delta_seconds']:+.2f}s)"
+                )
+            else:
+                print("  Target activation timing: unavailable or target changed")
+        else:
+            availability = chain.get("availability", {})
+            print(
+                "  Insufficient comparable data: "
+                f"baseline={availability.get('baseline', {}).get('reason')}, "
+                f"candidate={availability.get('candidate', {}).get('reason')}"
+            )
 
 
 

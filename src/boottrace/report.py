@@ -96,9 +96,13 @@ def write_html_report(record: BootRecord, output: Path, baseline: BootRecord | N
     compare_html = ""
     if baseline is not None:
         comparison = compare(baseline, record)
+        chain_payload = comparison.get("critical_chain_comparison", {})
         compare_html = (
             f"<h2>Regression analysis</h2><p>{comparison['summary']['count']} finding(s); "
             f"{comparison['summary']['errors']} error(s), {comparison['summary']['warnings']} warning(s).</p>"
+            f"<h3>Critical-chain comparison</h3>"
+            f"<pre>{html.escape(json.dumps(chain_payload, indent=2, sort_keys=True, allow_nan=False))}</pre>"
+            f"<h3>Regression findings</h3>"
             f"<pre>{html.escape(json.dumps(comparison['regressions'], indent=2, allow_nan=False))}</pre>"
         )
     fingerprint_data = fingerprint(record)

@@ -10,6 +10,7 @@
 - A unified event timeline using monotonic timestamps when available, retaining untimed observations rather than assigning fabricated positions.
 - Correlation of systemd blame durations with critical-chain membership, with chain-local delay candidates kept distinct from off-path slow units.
 - `systemd-analyze time`, `blame` and `critical-chain` integration plus service inventory/failure detection.
+- Cross-boot critical-chain topology and timing comparison, including target activation shifts, unit activation-duration regressions, dependency-edge changes and path membership.
 - Cross-boot stage-duration comparisons, service failure detection, driver inventory changes, command-line changes and initramfs diagnostic flags.
 - Evidence-ranked boot diagnosis with source-linked findings, actionable collection checks and explicit confidence levels.
 - Stable SHA-256 fingerprints for kernel/build configuration, command line, init system, firmware metadata, drivers, service inventory and reported timings.
@@ -47,7 +48,7 @@ boottrace regressions
 boottrace report <newer-boot-id> --baseline <older-boot-id> --output comparison.html
 ```
 
-The regression detector defaults to a stage-delay threshold of at least **1 second and 15%**. Tune it with `--absolute-threshold` and `--relative-threshold` (fraction, e.g. `0.10` for 10%). A stage is compared only when both snapshots contain a reported duration.
+The regression detector defaults to a stage-delay threshold of at least **1 second and 15%**. Tune it with `--absolute-threshold` and `--relative-threshold` (fraction, e.g. `0.10` for 10%). A stage is compared only when both snapshots contain a reported duration. When both snapshots include usable systemd critical-chain data, `compare` also reports units and dependency edges added or removed, target/order changes, target activation shifts and per-unit activation-duration regressions. Timing regressions use the same absolute and relative thresholds; missing timings remain unavailable rather than being treated as zero.
 
 ## Commands
 
@@ -56,7 +57,7 @@ The regression detector defaults to a stage-delay threshold of at least **1 seco
 | `boottrace collect` | Collect current boot evidence and save JSON snapshot |
 | `boottrace inspect [snapshot]` | Summarize a saved snapshot (`latest` by default) |
 | `boottrace timeline [snapshot]` | Display normalized events and timestamp anomalies |
-| `boottrace compare <boot-a> <boot-b>` | Compare two snapshots |
+| `boottrace compare <boot-a> <boot-b>` | Compare stage timings, service state and systemd critical-chain topology/timing |
 | `boottrace fingerprint [snapshot]` | Generate a deterministic SHA-256 fingerprint |
 | `boottrace diagnose [snapshot]` | Rank observed failures, timing signals and collector gaps |
 | `boottrace regressions [baseline candidate]` | Compare the latest two snapshots or the selected pair |
@@ -105,7 +106,7 @@ python -m pytest
 python -m boottrace --help
 ```
 
-Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, comparison thresholds, evidence-ranked diagnosis and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
+Synthetic fixtures validate dmesg/journal parsing, timestamp anomalies, missing collectors, systemd output parsing, incomplete records, cross-boot critical-chain topology/timing comparison, comparison thresholds, evidence-ranked diagnosis and HTML/JSON rendering. CI runs the suite on Ubuntu and Debian with Python 3.11–3.13.
 
 ## Limitations
 

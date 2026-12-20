@@ -59,3 +59,37 @@ def test_cli_diagnose_rejects_bad_threshold(tmp_path: Path, capsys):
     store_record(record, tmp_path)
     assert main(["diagnose", "latest", "--store-dir", str(tmp_path), "--slow-unit-seconds", "-1"]) == 2
     assert "slow-unit threshold" in capsys.readouterr().err
+
+
+
+def test_cli_compare_text_includes_critical_chain_delta(tmp_path: Path, capsys):
+    old = BootRecord.empty("old-chain", "host")
+    new = BootRecord.empty("new-chain", "host")
+    old.critical_chain = [
+        {"unit": "default.target", "activated_at_seconds": 20.0, "dependency": None}
+    ]
+    new.critical_chain = [
+        {"unit": "default.target", "activated_at_seconds": 25.0, "dependency": None}
+    ]
+    old.sources["systemd_critical_chain"] = {"status": "collected"}
+    new.sources["systemd_critical_chain"] = {"status": "collected"}
+    store_record(old, tmp_path)
+    store_record(new, tmp_path)
+    assert main(["compare", "old-chain", "new-chain", "--store-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "Critical-chain comparison: comparable" in output
+    assert "Target activation: 20.00s → 25.00s (+5.00s)" in output
+
+
+def test_cli_compare_json_exposes_chain_diagnostics(tmp_path: Path, capsys):
+    old = BootRecord.empty("old-json", "host")
+    new = BootRecord.empty("new-json", "host")
+    old.critical_chain = [{"unit": "default.target", "activated_at_seconds": 15.0}]
+    new.critical_chain = [{"unit": "default.target", "activated_at_seconds": 19.0}]
+    old.sources["systemd_critical_chain"] = {"status": "collected"}
+    new.sources["systemd_critical_chain"] = {"status": "collected"}
+    store_record(old, tmp_path)
+    store_record(new, tmp_path)
+    assert main(["compare", "old-json", "new-json", "--store-dir", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["critical_chain_comparison"]["timing"]["target_activation"]["delta_seconds"] == 4.0
